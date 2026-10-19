@@ -237,9 +237,9 @@ namespace chargelab {
             index_ = 0;
 
             while (true) {
-                auto const avail_begin = stream_.avail_in;
+                auto const avail_in_begin = stream_.avail_in;
+                auto const avail_out_begin = stream_.avail_out;
                 auto const ret = inflate(&stream_, Z_BLOCK);
-                auto const avail_end = stream_.avail_in;
                 if (ret != Z_OK && ret != Z_STREAM_END) {
                     if (!ignore_read_errors_) {
                         CHARGELAB_LOG_MESSAGE(warning) << "inflate failed with error code " << ret << ": "
@@ -252,7 +252,11 @@ namespace chargelab {
                 bytes_present = buffer_.size() - stream_.avail_out - index_;
                 if (bytes_present >= size)
                     break;
-                if (avail_begin == avail_end)
+
+                // Note: inflate with Z_BLOCK stops at block boundaries and can emit output from the window
+                // without consuming any input (and vice versa), so the stream is only stalled when neither
+                // avail_in nor avail_out moved.
+                if (stream_.avail_in == avail_in_begin && stream_.avail_out == avail_out_begin)
                     return nullptr;
             }
 
