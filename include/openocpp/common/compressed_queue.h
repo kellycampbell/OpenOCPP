@@ -198,13 +198,21 @@ namespace chargelab {
 
             int size_value {};
             auto size_ptr = readBlock(sizeof(size_value));
-            if (size_ptr == nullptr)
+            if (size_ptr == nullptr) {
+                // Note: running out of data on the size prefix is the normal way a stream ends. It only
+                // indicates lost records when the stream stopped part way through a record.
+                if (truncated_ && !ignore_read_errors_)
+                    CHARGELAB_LOG_MESSAGE(warning) << "Compressed stream truncated reading record header";
+
                 return std::nullopt;
+            }
 
             std::memcpy(&size_value, size_ptr, sizeof(size_value));
             auto data_ptr = readBlock(size_value);
             if (data_ptr == nullptr) {
-                CHARGELAB_LOG_MESSAGE(warning) << "Failed reading data block of size: " << size_value;
+                if (!ignore_read_errors_)
+                    CHARGELAB_LOG_MESSAGE(warning) << "Failed reading data block of size: " << size_value;
+
                 return std::nullopt;
             }
 
@@ -218,6 +226,12 @@ namespace chargelab {
             inflateEnd(&stream_);
             initialized_ = false;
             return true;
+        }
+
+        // True when a read ran out of data part way through a record, i.e. records were lost rather than the
+        // stream simply ending.
+        [[nodiscard]] bool truncated() const {
+            return truncated_;
         }
 
     private:
@@ -246,8 +260,11 @@ namespace chargelab {
                                                        << (stream_.msg != nullptr ? stream_.msg : "(null)");
                     }
 
+                    truncated_ = true;
                     return nullptr;
                 }
+                if (ret == Z_STREAM_END)
+                    stream_ended_ = true;
 
                 bytes_present = buffer_.size() - stream_.avail_out - index_;
                 if (bytes_present >= size)
@@ -256,8 +273,14 @@ namespace chargelab {
                 // Note: inflate with Z_BLOCK stops at block boundaries and can emit output from the window
                 // without consuming any input (and vice versa), so the stream is only stalled when neither
                 // avail_in nor avail_out moved.
-                if (stream_.avail_in == avail_in_begin && stream_.avail_out == avail_out_begin)
+                if (stream_.avail_in == avail_in_begin && stream_.avail_out == avail_out_begin) {
+                    // Stopping at a record boundary with the deflate stream properly terminated is the
+                    // expected end of the data. Anything else means records were lost.
+                    if (bytes_present > 0 || !stream_ended_)
+                        truncated_ = true;
+
                     return nullptr;
+                }
             }
 
             index_ += size;
@@ -271,6 +294,11 @@ namespace chargelab {
 
         bool initialized_ = false;
         std::size_t index_ = 0;
+
+        // Set once inflate reports the end of the deflate stream, and once a read has run out of data
+        // somewhere other than a clean record boundary at the end of that stream.
+        bool stream_ended_ = false;
+        bool truncated_ = false;
     };
 
     class CompressedQueueRawZLib {
