@@ -5,54 +5,54 @@
 #include "openocpp/model/system_types.h"
 
 #include <algorithm>
-#include <array>
+#include <cstdlib>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <string_view>
+
+#if defined(ESP_PLATFORM)
+#include "esp_heap_caps.h"
+#endif
 
 namespace chargelab {
     /**
-     * A bounded, fixed-capacity queue of pre-rendered log lines, sized entirely at compile time.
+     * A bounded queue of pre-rendered log lines whose storage is allocated once, at construction.
      *
      * This exists specifically for the logging listener path, which runs on whatever task emitted the
      * log message. That means:
      *
-     *   - Entries are trivially copyable PODs. Handing one to the consumer is a memcpy, not a transfer
-     *     of ownership, so there is no way for a producer and a consumer to end up owning the same
-     *     heap block (the failure mode that RingBuffer<T> with a std::string payload has when it is
-     *     used across tasks without a lock).
+     *   - Entries are copied by value into preallocated slots. Handing one to the consumer is a
+     *     memcpy, not a transfer of ownership, so there is no way for a producer and a consumer to end
+     *     up owning the same heap block.
      *   - pushBack performs no allocation. Producers must not call malloc while inside the logging
-     *     callback, which already runs under the global logging mutex.
+     *     callback, which already runs under the global logging mutex. All slots are allocated up
+     *     front (from PSRAM on ESP32 when available, so large slot counts are affordable).
      *   - The lock is held only for the duration of a memcpy, and no method here logs, so a producer
      *     can never block behind the consumer for a meaningful amount of time and the two mutexes can
      *     never be taken in opposing orders.
      *
-     * When the queue is full the oldest entry is overwritten, matching the previous RingBuffer
-     * behaviour. Overwrites are counted so the consumer can report them.
+     * When the queue is full the oldest entry is overwritten. Overwrites are counted so the consumer
+     * can report them.
      */
-    template <int Capacity, int MaxLineBytes>
     class LogMessageQueue {
-        static_assert(MaxLineBytes > 0 && MaxLineBytes <= 255, "length is stored as a uint8_t");
-
     public:
-        // Note: field order matters. Putting the 64-bit timestamp first and packing the small fields
-        // behind it leaves no padding, which is what lets a 240 byte line share a 256 byte slot.
-        struct Entry {
-            SystemTimeMillis timestamp;
-            int message_index;
+        static constexpr int kMaxSupportedLineBytes = UINT16_MAX;
 
-            // Bytes of this line that did not fit in text; zero if it was captured in full.
+        struct Entry {
+            SystemTimeMillis timestamp = (SystemTimeMillis)0;
+            int message_index = 0;
+
+            // Bytes of this line that did not fit in a slot; zero if it was captured in full.
             // Saturates rather than wrapping on absurdly long lines.
-            std::uint16_t truncated_bytes;
+            std::uint16_t truncated_bytes = 0;
 
             // Note: stored narrow; use logLevel() to read it back.
-            std::uint8_t level;
+            std::uint8_t level = 0;
 
             // Note: text is not null terminated; length is authoritative.
-            std::uint8_t length;
-
-            char text[MaxLineBytes];
+            std::uint16_t length = 0;
 
             [[nodiscard]] logging::LogLevel logLevel() const {
                 return (logging::LogLevel)level;
@@ -63,19 +63,46 @@ namespace chargelab {
             }
         };
 
-        static constexpr int capacity() {
-            return Capacity;
+        LogMessageQueue(int capacity, int max_line_bytes)
+            : capacity_(std::max(1, capacity)),
+              max_line_bytes_(std::clamp(max_line_bytes, 1, kMaxSupportedLineBytes))
+        {
+            headers_ = static_cast<Entry*>(allocate(sizeof(Entry) * capacity_));
+            text_ = static_cast<char*>(allocate((std::size_t)max_line_bytes_ * capacity_));
+            if (headers_ == nullptr || text_ == nullptr) {
+                release(headers_);
+                release(text_);
+                headers_ = nullptr;
+                text_ = nullptr;
+                capacity_ = 0;
+            }
         }
 
-        static constexpr int maxLineBytes() {
-            return MaxLineBytes;
+        ~LogMessageQueue() {
+            release(headers_);
+            release(text_);
+        }
+
+        LogMessageQueue(LogMessageQueue const&) = delete;
+        LogMessageQueue& operator=(LogMessageQueue const&) = delete;
+
+        [[nodiscard]] int capacity() const {
+            return capacity_;
+        }
+
+        [[nodiscard]] int maxLineBytes() const {
+            return max_line_bytes_;
+        }
+
+        [[nodiscard]] std::size_t allocatedBytes() const {
+            return (sizeof(Entry) + (std::size_t)max_line_bytes_) * capacity_;
         }
 
         /**
-         * Called from arbitrary tasks. The message is truncated to MaxLineBytes; prefix is written
+         * Called from arbitrary tasks. The message is truncated to maxLineBytes(); prefix is written
          * first so file/line context survives truncation.
          *
-         * Returns false if this push overwrote an unread entry.
+         * Returns false if this push overwrote an unread entry (or the queue has no storage).
          */
         bool pushBack(
                 int message_index,
@@ -85,44 +112,51 @@ namespace chargelab {
                 std::string_view const& message
         ) {
             std::lock_guard lock {mutex_};
+            if (capacity_ <= 0) {
+                dropped_++;
+                return false;
+            }
 
             bool overwrote = false;
             int index;
-            if (size_ < Capacity) {
-                index = (begin_ + size_) % Capacity;
+            if (size_ < capacity_) {
+                index = (begin_ + size_) % capacity_;
                 size_++;
             } else {
                 index = begin_;
-                begin_ = (begin_ + 1) % Capacity;
+                begin_ = (begin_ + 1) % capacity_;
                 overwrote = true;
                 dropped_++;
             }
 
-            auto& entry = buffer_[index];
+            auto& entry = headers_[index];
             entry.message_index = message_index;
             entry.timestamp = timestamp;
             entry.level = (std::uint8_t)level;
             entry.length = 0;
 
+            auto* const slot = text_ + (std::size_t)index * max_line_bytes_;
             std::size_t overflow = 0;
-            appendTruncated(entry, prefix, overflow);
-            appendTruncated(entry, message, overflow);
+            appendTruncated(entry, slot, prefix, overflow);
+            appendTruncated(entry, slot, message, overflow);
             entry.truncated_bytes = (std::uint16_t)std::min(overflow, (std::size_t)UINT16_MAX);
 
             return !overwrote;
         }
 
         /**
-         * Called from the consuming task. Copies the oldest entry into out and removes it.
+         * Called from the consuming task. Moves the oldest entry into out and text, and removes it.
+         * Allocating text is fine here because the consumer is not on the logging path.
          */
-        bool popFront(Entry& out) {
+        bool popFront(Entry& out, std::string& text) {
             std::lock_guard lock {mutex_};
             if (size_ <= 0) {
                 return false;
             }
 
-            out = buffer_[begin_];
-            begin_ = (begin_ + 1) % Capacity;
+            out = headers_[begin_];
+            text.assign(text_ + (std::size_t)begin_ * max_line_bytes_, out.length);
+            begin_ = (begin_ + 1) % capacity_;
             size_--;
             return true;
         }
@@ -147,26 +181,49 @@ namespace chargelab {
         }
 
     private:
-        static void appendTruncated(Entry& entry, std::string_view const& text, std::size_t& overflow) {
+        void appendTruncated(Entry& entry, char* slot, std::string_view const& text, std::size_t& overflow) const {
             if (text.empty()) {
                 return;
             }
 
-            auto const remaining = MaxLineBytes - (int)entry.length;
+            auto const remaining = max_line_bytes_ - (int)entry.length;
             if (remaining <= 0) {
                 overflow += text.size();
                 return;
             }
 
             auto const count = std::min((std::size_t)remaining, text.size());
-            std::memcpy(entry.text + entry.length, text.data(), count);
-            entry.length = (std::uint8_t)(entry.length + count);
+            std::memcpy(slot + entry.length, text.data(), count);
+            entry.length = (std::uint16_t)(entry.length + count);
             overflow += text.size() - count;
+        }
+
+        static void* allocate(std::size_t bytes) {
+#if defined(ESP_PLATFORM)
+            // Note: prefer PSRAM so a deep, wide queue does not compete with internal RAM.
+            if (void* result = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)) {
+                return result;
+            }
+            return heap_caps_malloc(bytes, MALLOC_CAP_8BIT);
+#else
+            return std::malloc(bytes);
+#endif
+        }
+
+        static void release(void* ptr) {
+#if defined(ESP_PLATFORM)
+            heap_caps_free(ptr);
+#else
+            std::free(ptr);
+#endif
         }
 
     private:
         mutable std::mutex mutex_;
-        std::array<Entry, Capacity> buffer_ {};
+        int capacity_;
+        int max_line_bytes_;
+        Entry* headers_ = nullptr;
+        char* text_ = nullptr;
         int begin_ = 0;
         int size_ = 0;
         int dropped_ = 0;

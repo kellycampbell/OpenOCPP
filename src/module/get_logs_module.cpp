@@ -17,8 +17,8 @@ GetLogsModule::GetLogsModule(
     assert(settings_ != nullptr);
 
     // Note: this callback runs on whichever task emitted the log message, concurrently with
-    // flushLogMessages on the OCPP task. It must not allocate and must not block: log_buffer_ takes
-    // fixed-size, trivially copyable entries for exactly that reason.
+    // flushLogMessages on the OCPP task. It must not allocate and must not block: log_buffer_
+    // preallocates all of its slots for exactly that reason.
     listener_ = std::make_shared<logging::LoggingListenerFunction>([&](logging::LogMetadata const& metadata, std::string_view const& message) {
         // Note: rendered into a stack buffer rather than a std::string to keep this path allocation free.
         char prefix_buffer[64];
@@ -60,7 +60,7 @@ GetLogsModule::GetLogsModule(
     CHARGELAB_LOG_MESSAGE(info) << "Size of operation: " << sizeof(operation_);
     CHARGELAB_LOG_MESSAGE(info) << "Size of listener: " << sizeof(*listener_);
     CHARGELAB_LOG_MESSAGE(info) << "Size of queue: " << sizeof(log_queue_);
-    CHARGELAB_LOG_MESSAGE(info) << "Size of buffer: " << sizeof(log_buffer_);
+    CHARGELAB_LOG_MESSAGE(info) << "Size of buffer: " << log_buffer_.allocatedBytes();
 }
 
 GetLogsModule::~GetLogsModule() {
@@ -76,15 +76,15 @@ void GetLogsModule::runUnconditionally() {
 }
 
 void GetLogsModule::flushLogMessages() {
-    // Note: this runs on the OCPP task. Entries are copied out of log_buffer_ as PODs and only then
-    // turned into heap-allocated LogLines, so the log-emitting tasks never allocate or take ownership.
+    // Note: this runs on the OCPP task. Entries are copied out of log_buffer_ and only then turned
+    // into heap-allocated LogLines, so the log-emitting tasks never allocate or take ownership.
     LogBuffer::Entry entry {};
-    for (int i=0; i < 10; i++) {
-        if (!log_buffer_.popFront(entry)) {
+    std::string message;
+    for (int i=0; i < kMaxFlushPerCall; i++) {
+        if (!log_buffer_.popFront(entry, message)) {
             break;
         }
 
-        std::string message {entry.text, (std::size_t)entry.length};
         if (entry.truncated()) {
             // Note: recorded inline so a truncated line is identifiable in the uploaded log itself,
             // not just in the counters.
@@ -200,7 +200,7 @@ void GetLogsModule::reportQueueSize() {
         CHARGELAB_LOG_MESSAGE(warning) << "Dropped " << dropped << " log messages - buffer overran between flushes";
     }
     if (truncated_lines_ > 0) {
-        CHARGELAB_LOG_MESSAGE(warning) << "Truncated " << truncated_lines_ << " log messages longer than " << kMaxLogLineBytes << " bytes";
+        CHARGELAB_LOG_MESSAGE(warning) << "Truncated " << truncated_lines_ << " log messages longer than " << log_buffer_.maxLineBytes() << " bytes";
         truncated_lines_ = 0;
     }
 

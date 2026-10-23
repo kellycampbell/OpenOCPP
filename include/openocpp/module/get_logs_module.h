@@ -74,14 +74,14 @@ namespace chargelab {
         static constexpr int kPriorityLogStatusNotification = 100;
         static constexpr int kQueueReportFrequencySeconds = 10;
 
-        // Note: the log buffer is statically sized because it is written from the logging callback,
-        // which runs on arbitrary tasks and must not allocate. kMaxLogLineBytes is the truncation
-        // point for a single line.
-        static constexpr int kMaxRingBufferSize = 12;
-        // Note: Entry carries a 16 byte header, so 240 makes each slot exactly 256 bytes. Lines
-        // longer than this are truncated, and the overflow is recorded per line and rendered into
-        // the uploaded log rather than being dropped silently.
-        static constexpr int kMaxLogLineBytes = 240;
+        // Note: the log buffer is allocated once up front (from PSRAM on ESP32) because it is written
+        // from the logging callback, which runs on arbitrary tasks and must not allocate.
+        // kMaxLogLineBytes is the truncation point for a single line; overflow is recorded per line
+        // and rendered into the uploaded log rather than being dropped silently.
+        static constexpr int kMaxRingBufferSize = 256;
+        static constexpr int kMaxLogLineBytes = 1024;
+        // Note: bounds how many entries are moved to log_queue_ per runUnconditionally call.
+        static constexpr int kMaxFlushPerCall = 64;
 
         // Note: arbitrary random assigned ID
         static constexpr std::uint64_t kOperationGroupId = 0xDB0A571F9D6E2A10ull;
@@ -122,10 +122,9 @@ namespace chargelab {
 
         std::optional<detail::UploadState> operation_ = std::nullopt;
         std::optional<SteadyPointMillis> last_queue_size_report_ = std::nullopt;
-        using LogBuffer = LogMessageQueue<kMaxRingBufferSize, kMaxLogLineBytes>;
-        static_assert(sizeof(LogBuffer::Entry) == 256, "Log entries are sized to land on an exact 256 byte slot");
+        using LogBuffer = LogMessageQueue;
 
-        LogBuffer log_buffer_;
+        LogBuffer log_buffer_ {kMaxRingBufferSize, kMaxLogLineBytes};
 
         // Note: only touched from the consuming task, so it needs no synchronization.
         int truncated_lines_ = 0;
