@@ -74,12 +74,13 @@ namespace chargelab {
         static constexpr int kPriorityLogStatusNotification = 100;
         static constexpr int kQueueReportFrequencySeconds = 10;
 
-        // Note: the log buffer is allocated once up front (from PSRAM on ESP32) because it is written
-        // from the logging callback, which runs on arbitrary tasks and must not allocate.
+        // Note: the log buffer is one block allocated once up front (from PSRAM on ESP32) because it
+        // is written from the logging callback, which runs on arbitrary tasks and must not allocate.
+        // Records are variable length, so the size is a byte budget rather than a line count.
         // kMaxLogLineBytes is the truncation point for a single line; overflow is recorded per line
         // and rendered into the uploaded log rather than being dropped silently.
-        static constexpr int kMaxRingBufferSize = 256;
-        static constexpr int kMaxLogLineBytes = 1024;
+        static constexpr int kLogBufferBytes = 64*1024;
+        static constexpr int kMaxLogLineBytes = 2048;
         // Note: bounds how many entries are moved to log_queue_ per runUnconditionally call.
         static constexpr int kMaxFlushPerCall = 64;
 
@@ -124,7 +125,7 @@ namespace chargelab {
         std::optional<SteadyPointMillis> last_queue_size_report_ = std::nullopt;
         using LogBuffer = LogMessageQueue;
 
-        LogBuffer log_buffer_ {kMaxRingBufferSize, kMaxLogLineBytes};
+        LogBuffer log_buffer_ {kLogBufferBytes, kMaxLogLineBytes};
 
         // Note: only touched from the consuming task, so it needs no synchronization.
         int truncated_lines_ = 0;

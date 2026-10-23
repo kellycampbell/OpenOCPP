@@ -60,7 +60,7 @@ GetLogsModule::GetLogsModule(
     CHARGELAB_LOG_MESSAGE(info) << "Size of operation: " << sizeof(operation_);
     CHARGELAB_LOG_MESSAGE(info) << "Size of listener: " << sizeof(*listener_);
     CHARGELAB_LOG_MESSAGE(info) << "Size of queue: " << sizeof(log_queue_);
-    CHARGELAB_LOG_MESSAGE(info) << "Size of buffer: " << log_buffer_.allocatedBytes();
+    CHARGELAB_LOG_MESSAGE(info) << "Size of buffer: " << log_buffer_.capacityBytes();
 }
 
 GetLogsModule::~GetLogsModule() {

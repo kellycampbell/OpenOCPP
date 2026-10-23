@@ -11,6 +11,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 #if defined(ESP_PLATFORM)
 #include "esp_heap_caps.h"
@@ -18,34 +19,36 @@
 
 namespace chargelab {
     /**
-     * A bounded queue of pre-rendered log lines whose storage is allocated once, at construction.
+     * A bounded byte ring of pre-rendered, variable-length log records whose storage is allocated
+     * once, at construction.
      *
      * This exists specifically for the logging listener path, which runs on whatever task emitted the
      * log message. That means:
      *
-     *   - Entries are copied by value into preallocated slots. Handing one to the consumer is a
-     *     memcpy, not a transfer of ownership, so there is no way for a producer and a consumer to end
-     *     up owning the same heap block.
+     *   - Records are copied by value into the ring. Handing one to the consumer is a memcpy, not a
+     *     transfer of ownership, so there is no way for a producer and a consumer to end up owning
+     *     the same heap block.
      *   - pushBack performs no allocation. Producers must not call malloc while inside the logging
-     *     callback, which already runs under the global logging mutex. All slots are allocated up
-     *     front (from PSRAM on ESP32 when available, so large slot counts are affordable).
+     *     callback, which already runs under the global logging mutex. The single backing block is
+     *     allocated up front (from PSRAM on ESP32 when available) and never freed or resized, so the
+     *     queue cannot fragment the heap however the record sizes vary.
      *   - The lock is held only for the duration of a memcpy, and no method here logs, so a producer
      *     can never block behind the consumer for a meaningful amount of time and the two mutexes can
      *     never be taken in opposing orders.
      *
-     * When the queue is full the oldest entry is overwritten. Overwrites are counted so the consumer
-     * can report them.
+     * Each record is an Entry header followed by exactly the text it needs, and records are always
+     * contiguous. When a record does not fit before the end of the buffer the writer wraps to the
+     * start and the unused tail is skipped. When the ring is full the oldest records are evicted
+     * until the new one fits. Evictions are counted so the consumer can report them.
      */
     class LogMessageQueue {
     public:
-        static constexpr int kMaxSupportedLineBytes = UINT16_MAX;
-
         struct Entry {
             SystemTimeMillis timestamp = (SystemTimeMillis)0;
             int message_index = 0;
 
-            // Bytes of this line that did not fit in a slot; zero if it was captured in full.
-            // Saturates rather than wrapping on absurdly long lines.
+            // Bytes of this line that did not fit under maxLineBytes(); zero if it was captured in
+            // full. Saturates rather than wrapping on absurdly long lines.
             std::uint16_t truncated_bytes = 0;
 
             // Note: stored narrow; use logLevel() to read it back.
@@ -62,31 +65,30 @@ namespace chargelab {
                 return truncated_bytes > 0;
             }
         };
+        static_assert(std::is_trivially_copyable_v<Entry>, "headers are memcpy'd in and out of the ring");
 
-        LogMessageQueue(int capacity, int max_line_bytes)
-            : capacity_(std::max(1, capacity)),
-              max_line_bytes_(std::clamp(max_line_bytes, 1, kMaxSupportedLineBytes))
+        static constexpr std::size_t kHeaderBytes = sizeof(Entry);
+
+        LogMessageQueue(int capacity_bytes, int max_line_bytes)
+            : max_line_bytes_(std::clamp(max_line_bytes, 1, (int)UINT16_MAX))
         {
-            headers_ = static_cast<Entry*>(allocate(sizeof(Entry) * capacity_));
-            text_ = static_cast<char*>(allocate((std::size_t)max_line_bytes_ * capacity_));
-            if (headers_ == nullptr || text_ == nullptr) {
-                release(headers_);
-                release(text_);
-                headers_ = nullptr;
-                text_ = nullptr;
+            // Note: the ring must always be able to hold one maximum-size record, or eviction could
+            // never make room for it.
+            capacity_ = std::max((std::size_t)std::max(capacity_bytes, 0), kHeaderBytes + (std::size_t)max_line_bytes_);
+            buffer_ = static_cast<char*>(allocate(capacity_));
+            if (buffer_ == nullptr) {
                 capacity_ = 0;
             }
         }
 
         ~LogMessageQueue() {
-            release(headers_);
-            release(text_);
+            release(buffer_);
         }
 
         LogMessageQueue(LogMessageQueue const&) = delete;
         LogMessageQueue& operator=(LogMessageQueue const&) = delete;
 
-        [[nodiscard]] int capacity() const {
+        [[nodiscard]] std::size_t capacityBytes() const {
             return capacity_;
         }
 
@@ -94,15 +96,11 @@ namespace chargelab {
             return max_line_bytes_;
         }
 
-        [[nodiscard]] std::size_t allocatedBytes() const {
-            return (sizeof(Entry) + (std::size_t)max_line_bytes_) * capacity_;
-        }
-
         /**
          * Called from arbitrary tasks. The message is truncated to maxLineBytes(); prefix is written
          * first so file/line context survives truncation.
          *
-         * Returns false if this push overwrote an unread entry (or the queue has no storage).
+         * Returns false if this push evicted unread entries (or the queue has no storage).
          */
         bool pushBack(
                 int message_index,
@@ -111,37 +109,61 @@ namespace chargelab {
                 std::string_view const& prefix,
                 std::string_view const& message
         ) {
+            auto const total = prefix.size() + message.size();
+            auto const stored = std::min(total, (std::size_t)max_line_bytes_);
+            auto const prefix_stored = std::min(prefix.size(), stored);
+            auto const message_stored = stored - prefix_stored;
+
+            Entry entry;
+            entry.message_index = message_index;
+            entry.timestamp = timestamp;
+            entry.level = (std::uint8_t)level;
+            entry.length = (std::uint16_t)stored;
+            entry.truncated_bytes = (std::uint16_t)std::min(total - stored, (std::size_t)UINT16_MAX);
+            auto const record_bytes = kHeaderBytes + stored;
+
             std::lock_guard lock {mutex_};
-            if (capacity_ <= 0) {
+            if (buffer_ == nullptr) {
                 dropped_++;
                 return false;
             }
 
-            bool overwrote = false;
-            int index;
-            if (size_ < capacity_) {
-                index = (begin_ + size_) % capacity_;
-                size_++;
-            } else {
-                index = begin_;
-                begin_ = (begin_ + 1) % capacity_;
-                overwrote = true;
-                dropped_++;
+            bool evicted = false;
+            while (true) {
+                if (count_ <= 0) {
+                    begin_ = 0;
+                    write_ = 0;
+                    wrapped_ = false;
+                }
+
+                if (!wrapped_) {
+                    if (capacity_ - write_ >= record_bytes) {
+                        break;
+                    }
+
+                    // Note: not enough room before the end, so skip the tail and continue from the
+                    // start, provided the front of the ring is free.
+                    if (begin_ >= record_bytes) {
+                        wrap_end_ = write_;
+                        write_ = 0;
+                        wrapped_ = true;
+                        break;
+                    }
+                } else if (begin_ - write_ >= record_bytes) {
+                    break;
+                }
+
+                dropOldest();
+                evicted = true;
             }
 
-            auto& entry = headers_[index];
-            entry.message_index = message_index;
-            entry.timestamp = timestamp;
-            entry.level = (std::uint8_t)level;
-            entry.length = 0;
+            std::memcpy(buffer_ + write_, &entry, kHeaderBytes);
+            std::memcpy(buffer_ + write_ + kHeaderBytes, prefix.data(), prefix_stored);
+            std::memcpy(buffer_ + write_ + kHeaderBytes + prefix_stored, message.data(), message_stored);
+            write_ += record_bytes;
+            count_++;
 
-            auto* const slot = text_ + (std::size_t)index * max_line_bytes_;
-            std::size_t overflow = 0;
-            appendTruncated(entry, slot, prefix, overflow);
-            appendTruncated(entry, slot, message, overflow);
-            entry.truncated_bytes = (std::uint16_t)std::min(overflow, (std::size_t)UINT16_MAX);
-
-            return !overwrote;
+            return !evicted;
         }
 
         /**
@@ -150,20 +172,19 @@ namespace chargelab {
          */
         bool popFront(Entry& out, std::string& text) {
             std::lock_guard lock {mutex_};
-            if (size_ <= 0) {
+            if (count_ <= 0) {
                 return false;
             }
 
-            out = headers_[begin_];
-            text.assign(text_ + (std::size_t)begin_ * max_line_bytes_, out.length);
-            begin_ = (begin_ + 1) % capacity_;
-            size_--;
+            std::memcpy(&out, buffer_ + begin_, kHeaderBytes);
+            text.assign(buffer_ + begin_ + kHeaderBytes, out.length);
+            advance(kHeaderBytes + out.length);
             return true;
         }
 
         [[nodiscard]] int size() const {
             std::lock_guard lock {mutex_};
-            return size_;
+            return count_;
         }
 
         [[nodiscard]] bool empty() const {
@@ -181,26 +202,27 @@ namespace chargelab {
         }
 
     private:
-        void appendTruncated(Entry& entry, char* slot, std::string_view const& text, std::size_t& overflow) const {
-            if (text.empty()) {
-                return;
-            }
+        // Note: callers hold mutex_ and guarantee count_ > 0.
+        void dropOldest() {
+            Entry entry;
+            std::memcpy(&entry, buffer_ + begin_, kHeaderBytes);
+            advance(kHeaderBytes + entry.length);
+            dropped_++;
+        }
 
-            auto const remaining = max_line_bytes_ - (int)entry.length;
-            if (remaining <= 0) {
-                overflow += text.size();
-                return;
+        void advance(std::size_t record_bytes) {
+            begin_ += record_bytes;
+            count_--;
+            if (wrapped_ && begin_ >= wrap_end_) {
+                // Note: the oldest data was the tail before the skipped gap; what remains starts at 0.
+                begin_ = 0;
+                wrapped_ = false;
             }
-
-            auto const count = std::min((std::size_t)remaining, text.size());
-            std::memcpy(slot + entry.length, text.data(), count);
-            entry.length = (std::uint16_t)(entry.length + count);
-            overflow += text.size() - count;
         }
 
         static void* allocate(std::size_t bytes) {
 #if defined(ESP_PLATFORM)
-            // Note: prefer PSRAM so a deep, wide queue does not compete with internal RAM.
+            // Note: prefer PSRAM so a large ring does not compete with internal RAM.
             if (void* result = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)) {
                 return result;
             }
@@ -220,12 +242,17 @@ namespace chargelab {
 
     private:
         mutable std::mutex mutex_;
-        int capacity_;
+        std::size_t capacity_ = 0;
         int max_line_bytes_;
-        Entry* headers_ = nullptr;
-        char* text_ = nullptr;
-        int begin_ = 0;
-        int size_ = 0;
+        char* buffer_ = nullptr;
+
+        // Note: unwrapped, live data is [begin_, write_). Once wrapped it is [begin_, wrap_end_)
+        // followed by [0, write_). The flag is needed to tell a full ring from an empty one.
+        std::size_t begin_ = 0;
+        std::size_t write_ = 0;
+        std::size_t wrap_end_ = 0;
+        bool wrapped_ = false;
+        int count_ = 0;
         int dropped_ = 0;
     };
 }
