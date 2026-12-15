@@ -127,7 +127,12 @@ namespace chargelab::logging {
         }
 
         ~LogAccumulator() {
-            PrintLogMessage(metadata_, accumulator_);
+            // Disabled levels skip the macro's body, so the accumulator is empty; printing it would
+            // still hand an empty message to the logging listeners (GetLog/GetDiagnostics uploads,
+            // log streaming), which don't apply the level filter themselves.
+            if (enabled_) {
+                PrintLogMessage(metadata_, accumulator_);
+            }
         }
 
         [[nodiscard]] bool getDone() const {
