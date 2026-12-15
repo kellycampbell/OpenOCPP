@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <ctime>
 
 namespace chargelab {
 
@@ -339,9 +340,35 @@ void GetLogsModule::uploadLogs() {
     operation_ = std::nullopt;
 }
 
+namespace {
+    // Renders the timestamp as a quoted ISO 8601 UTC time with milliseconds. The shared DateTime
+    // formatter is not used here because it drops the milliseconds, and it also produces every
+    // timestamp sent over OCPP, whose wire format should stay unchanged.
+    std::string renderTimestamp(SystemTimeMillis timestamp) {
+        auto const millis = static_cast<std::int64_t>(timestamp);
+        std::time_t seconds = static_cast<std::time_t>(millis / 1000);
+        int millisecond = static_cast<int>(millis % 1000);
+        if (millisecond < 0) {
+            seconds -= 1;
+            millisecond += 1000;
+        }
+
+        std::tm tm {};
+        if (gmtime_r(&seconds, &tm) == nullptr) {
+            return "null";
+        }
+
+        char buffer[40];
+        std::snprintf(buffer, sizeof(buffer), "\"%04d-%02d-%02dT%02d:%02d:%02d.%03dZ\"",
+                      tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+                      tm.tm_hour, tm.tm_min, tm.tm_sec, millisecond);
+        return buffer;
+    }
+}
+
 std::string GetLogsModule::renderLine(detail::LogLine const& line) {
     std::string result;
-    result += "[" + write_json_to_string(ocpp2_0::DateTime{line.timestamp}) + "] ";
+    result += "[" + renderTimestamp(line.timestamp) + "] ";
     result += "[" + write_json_to_string(line.level) + "] ";
     result += line.message;
     result += "\n";
