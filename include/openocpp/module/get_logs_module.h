@@ -26,6 +26,8 @@ namespace chargelab {
 
             std::optional<ocpp2_0::UploadLogStatusEnumType> last_status2_0 = std::nullopt;
             std::optional<SteadyPointMillis> first_attempt = std::nullopt;
+            // When the current attempt's connection was created; reported with the result.
+            SteadyPointMillis attempt_start {};
         };
 
         struct LogLine {

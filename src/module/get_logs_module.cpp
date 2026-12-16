@@ -328,7 +328,10 @@ void GetLogsModule::uploadLogs() {
         return;
     }
 
-    CHARGELAB_LOG_MESSAGE(warning) << "Upload succeeded - response was: " << status;
+    auto const duration_millis = static_cast<std::int64_t>(platform_->steadyClockNow() - operation_->attempt_start);
+    CHARGELAB_LOG_MESSAGE(warning) << "Upload succeeded - response was: " << status
+                                   << " (" << operation_->bytes_written << " bytes in " << duration_millis << " ms, "
+                                   << "attempt " << (operation_->total_failures + 1) << ")";
     checkAndUpdateStatus(ocpp2_0::UploadLogStatusEnumType::kUploaded);
     operation_ = std::nullopt;
 }
@@ -383,6 +386,7 @@ bool GetLogsModule::checkOrRetryConnection() {
 
     auto const uri = operation_->request.log.remoteLocation.value();
     CHARGELAB_LOG_MESSAGE(info) << "Uploading logs to: " << uri;
+    operation_->attempt_start = platform_->steadyClockNow();
     operation_->connection = platform_->putRequest(uri);
     if (operation_->connection == nullptr) {
         CHARGELAB_LOG_MESSAGE(warning) << "Failed creating post request for: " << uri;
