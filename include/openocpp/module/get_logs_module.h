@@ -8,6 +8,12 @@
 #include "openocpp/interface/platform_interface.h"
 #include "openocpp/common/log_message_queue.h"
 #include "openocpp/common/serialization.h"
+#include "openocpp/common/compressed_queue.h"
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <thread>
 
 namespace chargelab {
     namespace detail {
@@ -15,19 +21,10 @@ namespace chargelab {
             ocpp2_0::GetLogRequest request;
             std::string filename;
 
-            std::shared_ptr<RestConnectionInterface> connection = nullptr;
             int total_failures = 0;
-
-            std::size_t bytes_written = 0;
-            std::size_t content_length = 0;
-            int min_index = 0;
-            int max_index = 0;
-            int last_index = 0;
 
             std::optional<ocpp2_0::UploadLogStatusEnumType> last_status2_0 = std::nullopt;
             std::optional<SteadyPointMillis> first_attempt = std::nullopt;
-            // When the current attempt's connection was created; reported with the result.
-            SteadyPointMillis attempt_start {};
         };
 
         struct LogLine {
@@ -67,9 +64,57 @@ namespace chargelab {
         };
     }
 
+    namespace detail {
+        /**
+         * One upload attempt, run on its own thread (see GetLogsModule::runUploadJob).
+         *
+         * The OCPP task fills in the inputs, including a snapshot of the compressed log queue, before
+         * starting the thread, and doesn't touch them afterwards; the worker only reads them. The
+         * worker fills in the outputs and then publishes result, which the OCPP task polls; once it
+         * reads something other than kRunning the outputs are safe to read.
+         */
+        struct UploadJob {
+            enum class Result {
+                kRunning,
+                kSucceeded,
+                kCanceled,
+                kConnectFailed,
+                kOpenFailed,
+                kWriteFailed,
+                kSendFailed,
+                kPermissionDenied,
+                kBadStatus,
+            };
+
+            // Inputs
+            std::string uri;
+            std::string filename;
+            std::optional<SystemTimeMillis> oldest_timestamp = std::nullopt;
+            std::optional<SystemTimeMillis> latest_timestamp = std::nullopt;
+            bool only_security_logs = false;
+            CompressedQueueCustom<LogLine, LogLineSerializer> snapshot;
+
+            // Outputs
+            std::size_t content_length = 0;
+            std::size_t bytes_written = 0;
+            int lines = 0;
+            int status_code = 0;
+            std::int64_t duration_millis = 0;
+
+            // Set by the OCPP task to stop the worker early (a newer GetLog request, or shutdown).
+            std::atomic<bool> cancel {false};
+            std::atomic<Result> result {Result::kRunning};
+        };
+    }
+
     class GetLogsModule : public ServiceStatefulGeneral {
     private:
-        static constexpr int kUploadStepMaxTimeMillis = 100;
+        // The upload runs on its own thread so the OCPP task isn't blocked while it streams the log.
+        // The stack needs room for the TLS handshake in RestConnectionInterface::open().
+        static constexpr int kUploadTaskStackBytes = 10*1024;
+        // Rendered lines are collected into chunks of this size before being written, rather than
+        // being written one line (and one TLS record) at a time.
+        static constexpr std::size_t kUploadWriteChunkBytes = 4*1024;
         static constexpr int kPriorityLogStatusNotification = 100;
         static constexpr int kQueueReportFrequencySeconds = 10;
 
@@ -110,8 +155,11 @@ namespace chargelab {
     private:
         void reportQueueSize();
         void uploadLogs();
+        void startUploadAttempt();
+        void finishUploadAttempt();
+        void stopUploadJob();
+        static void runUploadJob(std::shared_ptr<PlatformInterface> platform, std::shared_ptr<detail::UploadJob> job);
         static std::string renderLine(detail::LogLine const& line);
-        bool checkOrRetryConnection();
         void checkAndUpdateStatus(ocpp2_0::UploadLogStatusEnumType status);
 
     private:
@@ -121,6 +169,9 @@ namespace chargelab {
         std::shared_ptr<logging::LoggingListenerFunction> listener_;
 
         std::optional<detail::UploadState> operation_ = std::nullopt;
+        // The upload attempt in progress, if any. Only touched from the OCPP task.
+        std::shared_ptr<detail::UploadJob> upload_job_ = nullptr;
+        std::thread upload_thread_;
         std::optional<SteadyPointMillis> last_queue_size_report_ = std::nullopt;
         using LogBuffer = LogMessageQueue;
 

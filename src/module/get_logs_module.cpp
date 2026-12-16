@@ -4,6 +4,10 @@
 #include <cstdio>
 #include <ctime>
 
+#if defined(ESP_PLATFORM)
+#include "esp_pthread.h"
+#endif
+
 namespace chargelab {
 
 GetLogsModule::GetLogsModule(
@@ -65,6 +69,10 @@ GetLogsModule::GetLogsModule(
 }
 
 GetLogsModule::~GetLogsModule() {
+    // Note: the worker holds its own references to the platform and its job, but has to finish
+    // before the module goes away.
+    stopUploadJob();
+
     // Note: the listener captures this by reference, so it has to be removed from the global list
     // before the members it touches are destroyed.
     logging::UnregisterLoggingListener(listener_);
@@ -137,6 +145,12 @@ GetLogsModule::onGetLogReq(const ocpp2_0::GetLogRequest& request) {
         // N01.FR.12
         status = ocpp2_0::LogStatusEnumType::kAcceptedCanceled;
 
+        // The attempt in progress, if any, stops early; uploadLogs then discards its result and
+        // starts on this request.
+        if (upload_job_ != nullptr) {
+            upload_job_->cancel = true;
+        }
+
         // N01.FR.20
         checkAndUpdateStatus(ocpp2_0::UploadLogStatusEnumType::kAcceptedCanceled);
     }
@@ -202,8 +216,17 @@ void GetLogsModule::reportQueueSize() {
 }
 
 void GetLogsModule::uploadLogs() {
-    if (!operation_.has_value())
+    if (upload_job_ != nullptr) {
+        if (upload_job_->result.load() == detail::UploadJob::Result::kRunning) {
+            return;
+        }
+        finishUploadAttempt();
         return;
+    }
+
+    if (!operation_.has_value()) {
+        return;
+    }
 
     if ((int)operation_->total_failures > optional::GetOrDefault(operation_->request.retries, 0)) {
         // N01.FR.10
@@ -212,128 +235,235 @@ void GetLogsModule::uploadLogs() {
         return;
     }
 
-    if (!checkOrRetryConnection())
-        return;
-    if (!operation_->first_attempt.has_value())
+    if (operation_->first_attempt.has_value()) {
+        auto const delta_seconds = (platform_->steadyClockNow() - operation_->first_attempt.value())/1000;
+        auto const interval = optional::GetOrDefault(operation_->request.retryInterval, 0);
+        if (delta_seconds < interval*operation_->total_failures) {
+            return;
+        }
+    } else {
         operation_->first_attempt = platform_->steadyClockNow();
-
-    checkAndUpdateStatus(ocpp2_0::UploadLogStatusEnumType::kUploading);
-
-    bool wrote_first = false;
-    bool ran_out_of_time = false;
-    auto const start_ts = platform_->steadyClockNow();
-    {
-        bool only_security_logs = operation_->request.logType == ocpp2_0::LogEnumType::kSecurityLog;
-        log_queue_.visit([&] (std::string_view const&, detail::LogLine const& line) {
-            if (ran_out_of_time)
-                return;
-            if (operation_->connection == nullptr)
-                return;
-            if (operation_->bytes_written >= operation_->content_length)
-                return;
-
-            if (wrote_first) {
-                if (platform_->steadyClockNow() - start_ts > kUploadStepMaxTimeMillis) {
-                    ran_out_of_time = true;
-                    return;
-                }
-            }
-
-            auto const& log = operation_->request.log;
-            if (log.oldestTimestamp.has_value() && log.oldestTimestamp->isAfter(line.timestamp, false))
-                return;
-            if (log.latestTimestamp.has_value() && log.latestTimestamp->isBefore(line.timestamp, false))
-                return;
-            if (only_security_logs && line.message.find("[security]") == std::string::npos)
-                return;
-
-            // Note: allowing for integer overflow; checking if message_index < min_index
-            if (line.message_index - operation_->min_index < 0)
-                return;
-
-            // Note: allowing for integer overflow; checking if message_index > max_index
-            if (line.message_index - operation_->max_index > 0)
-                return;
-
-            // Note: allowing for integer overflow; checking if message_index <= last_index
-            if (line.message_index - operation_->last_index <= 0)
-                return;
-
-            // Truncate the message to fit in the original content_length
-            auto message = renderLine(line);
-            if (operation_->bytes_written + message.size() > operation_->content_length) {
-                auto const truncated = operation_->bytes_written + message.size() - operation_->content_length;
-                message.resize(std::min(std::max((std::size_t)0, truncated), message.size()));
-            }
-
-            if (!operation_->connection->write(message.data(), message.size())) {
-                CHARGELAB_LOG_MESSAGE(info) << "Failed writing payload at " << operation_->bytes_written << " bytes";
-                checkAndUpdateStatus(ocpp2_0::UploadLogStatusEnumType::kUploadFailure);
-                operation_->total_failures++;
-                operation_->connection = nullptr;
-                return;
-            }
-
-            operation_->last_index = line.message_index;
-            operation_->bytes_written += message.size();
-            wrote_first = true;
-        });
     }
 
-    if (ran_out_of_time)
-        return;
-    if (operation_->connection == nullptr)
-        return;
+    startUploadAttempt();
+}
 
-    std::string buffer;
-    while (operation_->bytes_written < operation_->content_length) {
-        // Note: this can happen if log lines are removed while an upload operation is in progress
-        buffer.resize(std::min((std::size_t)1024, operation_->content_length - operation_->bytes_written), ' ');
+void GetLogsModule::startUploadAttempt() {
+    auto job = std::make_shared<detail::UploadJob>();
+    auto const& log = operation_->request.log;
+    job->uri = log.remoteLocation.value();
+    job->filename = operation_->filename;
+    if (log.oldestTimestamp.has_value()) {
+        job->oldest_timestamp = log.oldestTimestamp->getTimestamp();
+    }
+    if (log.latestTimestamp.has_value()) {
+        job->latest_timestamp = log.latestTimestamp->getTimestamp();
+    }
+    job->only_security_logs = operation_->request.logType == ocpp2_0::LogEnumType::kSecurityLog;
 
-        if (!operation_->connection->write(buffer.data(), buffer.size())) {
-            CHARGELAB_LOG_MESSAGE(warning) << "Failed writing padding to server";
-            checkAndUpdateStatus(ocpp2_0::UploadLogStatusEnumType::kUploadFailure);
-            operation_->total_failures++;
-            operation_->connection = nullptr;
+    // Note: a copy of the compressed blocks (a memcpy, mostly into PSRAM), so the worker never
+    // touches log_queue_, and lines added or trimmed during the upload don't affect it.
+    job->snapshot = log_queue_;
+
+    CHARGELAB_LOG_MESSAGE(info) << "Uploading logs to: " << job->uri
+                                << " (attempt " << (operation_->total_failures + 1) << ", "
+                                << job->snapshot.totalBytes() << " compressed bytes)";
+    checkAndUpdateStatus(ocpp2_0::UploadLogStatusEnumType::kUploading);
+
+    upload_job_ = job;
+
+#if defined(ESP_PLATFORM)
+    // Note: std::thread takes its stack size and priority from the calling thread's pthread
+    // config, so set it for this thread only and put the defaults back afterwards. Priority 0
+    // matches the OCPP and EVSE tasks, so decompressing the log doesn't starve them.
+    auto config = esp_pthread_get_default_config();
+    config.stack_size = kUploadTaskStackBytes;
+    config.prio = 0;
+    config.thread_name = "LOG_UPLOAD";
+    esp_pthread_set_cfg(&config);
+#endif
+
+    upload_thread_ = std::thread([platform = platform_, job]() {
+        runUploadJob(platform, job);
+    });
+
+#if defined(ESP_PLATFORM)
+    auto const defaults = esp_pthread_get_default_config();
+    esp_pthread_set_cfg(&defaults);
+#endif
+}
+
+void GetLogsModule::finishUploadAttempt() {
+    using Result = detail::UploadJob::Result;
+
+    if (upload_thread_.joinable()) {
+        upload_thread_.join();
+    }
+    auto const job = std::move(upload_job_);
+    upload_job_ = nullptr;
+
+    // Note: canceled when a newer GetLog request replaced the one this attempt belonged to; that
+    // request starts its own attempt on the next call.
+    auto const result = job->result.load();
+    if (job->cancel.load() || result == Result::kCanceled || !operation_.has_value()) {
+        CHARGELAB_LOG_MESSAGE(info) << "Canceled log upload to: " << job->uri;
+        return;
+    }
+
+    if (result == Result::kSucceeded) {
+        CHARGELAB_LOG_MESSAGE(warning) << "Upload succeeded - response was: " << job->status_code
+                                       << " (" << job->bytes_written << " bytes, " << job->lines << " lines in "
+                                       << job->duration_millis << " ms, attempt " << (operation_->total_failures + 1) << ")";
+        checkAndUpdateStatus(ocpp2_0::UploadLogStatusEnumType::kUploaded);
+        operation_ = std::nullopt;
+        return;
+    }
+
+    // N01.FR.10
+    auto status = ocpp2_0::UploadLogStatusEnumType::kUploadFailure;
+    if (result == Result::kPermissionDenied) {
+        status = ocpp2_0::UploadLogStatusEnumType::kPermissionDenied;
+    } else if (result == Result::kBadStatus) {
+        status = ocpp2_0::UploadLogStatusEnumType::kBadMessage;
+    }
+
+    CHARGELAB_LOG_MESSAGE(warning) << "Log upload attempt " << (operation_->total_failures + 1) << " failed after "
+                                   << job->duration_millis << " ms (" << job->bytes_written << " of "
+                                   << job->content_length << " bytes written)";
+    checkAndUpdateStatus(status);
+    operation_->total_failures++;
+}
+
+void GetLogsModule::stopUploadJob() {
+    if (upload_job_ != nullptr) {
+        upload_job_->cancel = true;
+    }
+    if (upload_thread_.joinable()) {
+        upload_thread_.join();
+    }
+    upload_job_ = nullptr;
+}
+
+void GetLogsModule::runUploadJob(std::shared_ptr<PlatformInterface> platform, std::shared_ptr<detail::UploadJob> job) {
+    using Result = detail::UploadJob::Result;
+
+    auto const start = platform->steadyClockNow();
+    auto const finish = [&](Result result) {
+        job->duration_millis = static_cast<std::int64_t>(platform->steadyClockNow() - start);
+        job->result = result;
+    };
+
+    CHARGELAB_TRY {
+        auto const included = [&](detail::LogLine const& line) {
+            auto const timestamp = static_cast<std::int64_t>(line.timestamp);
+            if (job->oldest_timestamp.has_value() && timestamp < static_cast<std::int64_t>(job->oldest_timestamp.value())) {
+                return false;
+            }
+            if (job->latest_timestamp.has_value() && timestamp > static_cast<std::int64_t>(job->latest_timestamp.value())) {
+                return false;
+            }
+            if (job->only_security_logs && line.message.find("[security]") == std::string::npos) {
+                return false;
+            }
+            return true;
+        };
+
+        // First pass: the Content-Length. The snapshot can't change, so the second pass renders
+        // exactly the same bytes.
+        job->snapshot.visit([&](std::string_view const&, detail::LogLine const& line) {
+            if (job->cancel.load() || !included(line)) {
+                return;
+            }
+            job->content_length += renderLine(line).size();
+            job->lines++;
+        });
+        if (job->cancel.load()) {
+            finish(Result::kCanceled);
             return;
         }
 
-        CHARGELAB_LOG_MESSAGE(warning) << "Added padding: " << buffer.size() << " bytes";
-        operation_->bytes_written += buffer.size();
-    }
+        auto connection = platform->putRequest(job->uri);
+        if (connection == nullptr) {
+            CHARGELAB_LOG_MESSAGE(warning) << "Failed creating put request for: " << job->uri;
+            finish(Result::kConnectFailed);
+            return;
+        }
 
-    if (!operation_->connection->send()) {
-        CHARGELAB_LOG_MESSAGE(warning) << "Failed finishing HTTP request";
-        checkAndUpdateStatus(ocpp2_0::UploadLogStatusEnumType::kUploadFailure);
-        operation_->total_failures++;
-        operation_->connection = nullptr;
-        return;
-    }
+        // N01.FR.19
+        connection->setHeader("Content-Type", "text/plain");
+        connection->setHeader("Content-Disposition", job->filename);
+        if (!connection->open(job->content_length)) {
+            CHARGELAB_LOG_MESSAGE(warning) << "Failed opening connection to server";
+            finish(Result::kOpenFailed);
+            return;
+        }
+        CHARGELAB_LOG_MESSAGE(info) << "Connection opened to server - uploading " << job->content_length
+                                    << " bytes (" << job->lines << " lines)...";
 
-    auto const status = operation_->connection->getStatusCode();
-    if (status == 403) {
-        CHARGELAB_LOG_MESSAGE(warning) << "Unauthorized response from server: " << status;
-        // N01.FR.10
-        checkAndUpdateStatus(ocpp2_0::UploadLogStatusEnumType::kPermissionDenied);
-        operation_->total_failures++;
-        operation_->connection = nullptr;
-        return;
-    }
-    if (status < 200 || status >= 300) {
-        CHARGELAB_LOG_MESSAGE(warning) << "Unexpected status code: " << status;
-        // N01.FR.10
-        checkAndUpdateStatus(ocpp2_0::UploadLogStatusEnumType::kBadMessage);
-        operation_->total_failures++;
-        operation_->connection = nullptr;
-        return;
-    }
+        // Second pass: render and send, in chunks rather than one write per line.
+        std::string chunk;
+        chunk.reserve(kUploadWriteChunkBytes);
+        bool failed = false;
+        auto const flush = [&]() {
+            std::size_t offset = 0;
+            while (offset < chunk.size()) {
+                auto const written = connection->write(chunk.data() + offset, (int)(chunk.size() - offset));
+                if (written <= 0) {
+                    CHARGELAB_LOG_MESSAGE(warning) << "Failed writing payload at " << (job->bytes_written + offset)
+                                                   << " bytes: " << written;
+                    return false;
+                }
+                offset += (std::size_t)written;
+            }
+            job->bytes_written += chunk.size();
+            chunk.clear();
+            return true;
+        };
 
-    auto const duration_millis = static_cast<std::int64_t>(platform_->steadyClockNow() - operation_->attempt_start);
-    CHARGELAB_LOG_MESSAGE(warning) << "Upload succeeded - response was: " << status
-                                   << " (" << operation_->bytes_written << " bytes in " << duration_millis << " ms, "
-                                   << "attempt " << (operation_->total_failures + 1) << ")";
-    checkAndUpdateStatus(ocpp2_0::UploadLogStatusEnumType::kUploaded);
-    operation_ = std::nullopt;
+        job->snapshot.visit([&](std::string_view const&, detail::LogLine const& line) {
+            if (failed || job->cancel.load() || !included(line)) {
+                return;
+            }
+            chunk += renderLine(line);
+            if (chunk.size() >= kUploadWriteChunkBytes && !flush()) {
+                failed = true;
+            }
+        });
+        if (!failed && !job->cancel.load() && !chunk.empty() && !flush()) {
+            failed = true;
+        }
+        if (job->cancel.load()) {
+            finish(Result::kCanceled);
+            return;
+        }
+        if (failed) {
+            finish(Result::kWriteFailed);
+            return;
+        }
+
+        if (!connection->send()) {
+            CHARGELAB_LOG_MESSAGE(warning) << "Failed finishing HTTP request";
+            finish(Result::kSendFailed);
+            return;
+        }
+
+        job->status_code = connection->getStatusCode();
+        if (job->status_code == 403) {
+            CHARGELAB_LOG_MESSAGE(warning) << "Unauthorized response from server: " << job->status_code;
+            finish(Result::kPermissionDenied);
+            return;
+        }
+        if (job->status_code < 200 || job->status_code >= 300) {
+            CHARGELAB_LOG_MESSAGE(warning) << "Unexpected status code: " << job->status_code;
+            finish(Result::kBadStatus);
+            return;
+        }
+
+        finish(Result::kSucceeded);
+    } CHARGELAB_CATCH {
+        CHARGELAB_LOG_MESSAGE(error) << "Log upload failed unexpectedly: " << e.what();
+        finish(Result::kWriteFailed);
+    }
 }
 
 namespace {
@@ -369,85 +499,6 @@ std::string GetLogsModule::renderLine(detail::LogLine const& line) {
     result += line.message;
     result += "\n";
     return result;
-}
-
-bool GetLogsModule::checkOrRetryConnection() {
-    if (!operation_.has_value())
-        return false;
-    if (operation_->connection != nullptr)
-        return true;
-
-    if (operation_->first_attempt.has_value()) {
-        auto const delta_seconds = (platform_->steadyClockNow() - operation_->first_attempt.value())/1000;
-        auto const interval = optional::GetOrDefault(operation_->request.retryInterval, 0);
-        if (delta_seconds < interval*operation_->total_failures)
-            return false;
-    }
-
-    auto const uri = operation_->request.log.remoteLocation.value();
-    CHARGELAB_LOG_MESSAGE(info) << "Uploading logs to: " << uri;
-    operation_->attempt_start = platform_->steadyClockNow();
-    operation_->connection = platform_->putRequest(uri);
-    if (operation_->connection == nullptr) {
-        CHARGELAB_LOG_MESSAGE(warning) << "Failed creating post request for: " << uri;
-        // N01.FR.10
-        checkAndUpdateStatus(ocpp2_0::UploadLogStatusEnumType::kUploadFailure);
-        operation_->total_failures++;
-        return false;
-    }
-
-    // Compute the size and index limits
-    std::optional<int> min_index = std::nullopt;
-    std::optional<int> max_index = std::nullopt;
-    std::size_t content_length = 0;
-    {
-        log_queue_.visit([&] (std::string_view const&, detail::LogLine const& line) {
-            auto const& log = operation_->request.log;
-            if (log.oldestTimestamp.has_value() && log.oldestTimestamp->isAfter(line.timestamp, false))
-                return;
-            if (log.latestTimestamp.has_value() && log.latestTimestamp->isBefore(line.timestamp, false))
-                return;
-
-            if (!min_index.has_value()) {
-                min_index = line.message_index;
-            } else {
-                // Note: allowing for integer overflow; checking if message_index < min_index
-                if (line.message_index - min_index.value() < 0)
-                    min_index = line.message_index;
-            }
-
-            if (!max_index.has_value()) {
-                max_index = line.message_index;
-            } else {
-                // Note: allowing for integer overflow; checking if message_index > max_index
-                if (line.message_index - max_index.value() > 0)
-                    max_index = line.message_index;
-            }
-
-            content_length += renderLine(line).size();
-        });
-    }
-
-    operation_->bytes_written = 0;
-    operation_->content_length = content_length;
-    operation_->min_index = optional::GetOrDefault(min_index, 0);
-    operation_->max_index = optional::GetOrDefault(max_index, 0);
-    operation_->last_index = optional::GetOrDefault(min_index, 0) - 1;
-
-    // N01.FR.19
-    operation_->connection->setHeader("Content-Type", "text/plain");
-    operation_->connection->setHeader("Content-Disposition", operation_->filename);
-
-    if (!operation_->connection->open(content_length)) {
-        CHARGELAB_LOG_MESSAGE(warning) << "Failed opening connection to server";
-        checkAndUpdateStatus(ocpp2_0::UploadLogStatusEnumType::kUploadFailure);
-        operation_->total_failures++;
-        operation_->connection = nullptr;
-    } else {
-        CHARGELAB_LOG_MESSAGE(info) << "Connection opened to server - uploading " << content_length << " bytes...";
-    }
-
-    return true;
 }
 
 void GetLogsModule::checkAndUpdateStatus(ocpp2_0::UploadLogStatusEnumType status) {
