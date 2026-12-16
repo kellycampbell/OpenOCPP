@@ -6,11 +6,18 @@
 #include <optional>
 #include <vector>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <new>
+#include <type_traits>
 #include <variant>
 #include <string>
 
 #include "zlib.h"
+
+#if defined(ESP_PLATFORM)
+#include "esp_heap_caps.h"
+#endif
 
 namespace chargelab {
     namespace detail {
@@ -301,8 +308,87 @@ namespace chargelab {
         bool truncated_ = false;
     };
 
+    namespace detail {
+        /**
+         * Allocator for compressed queue blocks that records which memory a block should live in.
+         * On ESP32, external blocks prefer PSRAM and internal blocks prefer internal RAM; each falls
+         * back to the other when its preferred memory is exhausted. Elsewhere both use malloc.
+         *
+         * Every block is freed the same way whichever memory it came from, so all instances compare
+         * equal and the flag simply travels with the vector on copy, move and swap.
+         */
+        template <typename T>
+        struct BlockAllocator {
+            using value_type = T;
+            using propagate_on_container_copy_assignment = std::true_type;
+            using propagate_on_container_move_assignment = std::true_type;
+            using propagate_on_container_swap = std::true_type;
+            using is_always_equal = std::true_type;
+
+            bool external = false;
+
+            BlockAllocator() = default;
+
+            explicit BlockAllocator(bool external_memory) : external(external_memory) {
+            }
+
+            template <typename U>
+            BlockAllocator(BlockAllocator<U> const& other) : external(other.external) {
+            }
+
+            T* allocate(std::size_t count) {
+                auto const bytes = count * sizeof(T);
+#if defined(ESP_PLATFORM)
+                auto const preferred = external ? MALLOC_CAP_SPIRAM : MALLOC_CAP_INTERNAL;
+                void* result = heap_caps_malloc(bytes, preferred | MALLOC_CAP_8BIT);
+                if (result == nullptr) {
+                    result = heap_caps_malloc(bytes, MALLOC_CAP_8BIT);
+                }
+#else
+                void* result = std::malloc(bytes);
+#endif
+                if (result == nullptr) {
+#if defined(__cpp_exceptions)
+                    throw std::bad_alloc();
+#else
+                    std::abort();
+#endif
+                }
+                return static_cast<T*>(result);
+            }
+
+            void deallocate(T* ptr, std::size_t) {
+#if defined(ESP_PLATFORM)
+                heap_caps_free(ptr);
+#else
+                std::free(ptr);
+#endif
+            }
+
+            template <typename U>
+            bool operator==(BlockAllocator<U> const&) const {
+                return true;
+            }
+
+            template <typename U>
+            bool operator!=(BlockAllocator<U> const&) const {
+                return false;
+            }
+        };
+    }
+
+    /**
+     * A FIFO of records stored as a sequence of independently compressed blocks.
+     *
+     * Only the last block takes new records, and every pushBack decompresses and rewrites it, so it
+     * is kept in internal RAM. Once it fills up and a new block is started it is moved to PSRAM,
+     * where the older blocks, which are only read or dropped, are kept. Large queues then cost
+     * internal RAM for just the one block being written.
+     */
     class CompressedQueueRawZLib {
     public:
+        using Block = std::vector<uint8_t, detail::BlockAllocator<uint8_t>>;
+
         CompressedQueueRawZLib() {
         }
 
@@ -350,7 +436,7 @@ namespace chargelab {
             if (empty) {
                 blocks_.erase(blocks_.begin());
             } else {
-                blocks_.front() = deflate_buffer_;
+                blocks_.front() = makeBlock(deflate_buffer_, blocks_.size() > 1);
             }
 
             return result;
@@ -383,7 +469,7 @@ namespace chargelab {
                 CHARGELAB_LOG_MESSAGE(warning) << "Failed closing output stream - offline messages were dropped";
                 blocks_.erase(blocks_.begin());
             } else {
-                blocks_.front() = deflate_buffer_;
+                blocks_.front() = makeBlock(deflate_buffer_, blocks_.size() > 1);
             }
         }
 
@@ -416,7 +502,7 @@ namespace chargelab {
                 }
 
                 // Note: freeing the reader and writer before resizing buffer
-                blocks_.back() = deflate_buffer_;
+                blocks_.back() = makeBlock(deflate_buffer_, false);
             } else {
                 // Otherwise add a new block
                 {
@@ -429,8 +515,12 @@ namespace chargelab {
                     }
                 }
 
-                // Note: freeing the writer before adding new buffer
-                blocks_.push_back(deflate_buffer_);
+                // Note: freeing the writer before adding new buffer. The block that was being written
+                // is full now, so it moves to PSRAM and the new one takes its place in internal RAM.
+                if (!blocks_.empty()) {
+                    place(blocks_.back(), true);
+                }
+                blocks_.push_back(makeBlock(deflate_buffer_, false));
             }
         }
 
@@ -453,7 +543,7 @@ namespace chargelab {
             bool empty = true;
             CompressedOutputStreamZLib writer{deflate_buffer_};
 
-            std::vector<std::vector<uint8_t>> original_blocks;
+            std::vector<Block> original_blocks;
             std::swap(blocks_, original_blocks);
 
             for (auto& block : original_blocks) {
@@ -472,7 +562,7 @@ namespace chargelab {
                         if (!writer.close()) {
                             CHARGELAB_LOG_MESSAGE(error) << "Failed closing compressed stream - blocks were dropped";
                         } else {
-                            blocks_.push_back(deflate_buffer_);
+                            blocks_.push_back(makeBlock(deflate_buffer_, true));
                         }
 
                         empty = true;
@@ -480,7 +570,7 @@ namespace chargelab {
                     }
                 }
 
-                std::vector<uint8_t> empty_buffer{};
+                Block empty_buffer{};
                 std::swap(empty_buffer, block);
 
                 // This may be a long-running operation, so sleep briefly between individual blocks to yield to other
@@ -493,8 +583,12 @@ namespace chargelab {
                 if (!writer.close()) {
                     CHARGELAB_LOG_MESSAGE(error) << "Failed closing compressed stream - blocks were dropped";
                 } else {
-                    blocks_.push_back(deflate_buffer_);
+                    blocks_.push_back(makeBlock(deflate_buffer_, true));
                 }
+            }
+
+            if (!blocks_.empty()) {
+                place(blocks_.back(), false);
             }
         }
 
@@ -508,6 +602,23 @@ namespace chargelab {
                 result += block.size();
 
             return result;
+        }
+
+        /**
+         * Drops whole blocks from the front, oldest records first, until the compressed size is at
+         * most max_total_bytes. Unlike removeIf this does not decompress anything, so its cost does
+         * not grow with the size of the queue. Returns the number of blocks dropped.
+         */
+        int dropFrontBlocksUntil(std::size_t max_total_bytes) {
+            auto total = totalBytes();
+            int dropped = 0;
+            while (!blocks_.empty() && total > max_total_bytes) {
+                total -= blocks_.front().size();
+                blocks_.erase(blocks_.begin());
+                dropped++;
+            }
+
+            return dropped;
         }
 
         [[nodiscard]] bool empty() const {
@@ -528,13 +639,32 @@ namespace chargelab {
                 if (!next.has_value())
                     break;
 
-                blocks_.push_back(next.value());
+                blocks_.push_back(makeBlock(next.value(), true));
+            }
+
+            if (!blocks_.empty()) {
+                place(blocks_.back(), false);
             }
         }
 
     private:
-        // Note: using a shared deflate and inflate buffer here to reduce memory fragmentation
-        std::vector<std::vector<uint8_t>> blocks_;
+        // Copies data into a new block in PSRAM (external) or internal RAM.
+        static Block makeBlock(std::vector<uint8_t> const& data, bool external) {
+            Block result {detail::BlockAllocator<uint8_t> {external}};
+            result.assign(data.begin(), data.end());
+            return result;
+        }
+
+        // Moves a block to PSRAM (external) or internal RAM, if it isn't there already.
+        static void place(Block& block, bool external) {
+            if (block.get_allocator().external != external) {
+                block = Block {block.begin(), block.end(), detail::BlockAllocator<uint8_t> {external}};
+            }
+        }
+
+        // Note: using a shared deflate and inflate buffer here to reduce memory fragmentation. Those
+        // two stay in internal RAM; blocks_ is split between internal RAM and PSRAM as described above.
+        std::vector<Block> blocks_;
         std::vector<uint8_t> deflate_buffer_;
         std::vector<uint8_t> inflate_buffer_;
     };
@@ -597,6 +727,10 @@ namespace chargelab {
 
         [[nodiscard]] std::size_t totalBytes() const {
             return queue_.totalBytes();
+        }
+
+        int dropFrontBlocksUntil(std::size_t max_total_bytes) {
+            return queue_.dropFrontBlocksUntil(max_total_bytes);
         }
 
         [[nodiscard]] bool empty() const {

@@ -1997,6 +1997,21 @@ namespace chargelab {
                 [](auto const&) {return true;}
         };
 
+        // Compressed size of the log history kept for GetLog uploads. The oldest compressed blocks
+        // (about 5 KB each) are dropped once it is exceeded; takes effect without a reboot.
+        SettingInt LogMaxRetainedBytes {
+                []() {
+                    return SettingMetadata {
+                            "LogMaxRetainedBytes",
+                            SettingConfig::rwPolicy(),
+                            DeviceModel1_6 {"LogMaxRetainedBytes"},
+                            DeviceModel2_0 {{"CustomizationCtrlr"}, {"LogMaxRetainedBytes"}, {"B", ocpp2_0::DataEnumType::kinteger}},
+                            std::to_string(128*1024)
+                    };
+                },
+                [](auto const& value) {return value >= 16*1024 && value <= 1024*1024;}
+        };
+
         SettingString ActiveFirmwareSlotId {
                 []() {
                     return SettingMetadata {
@@ -3367,6 +3382,7 @@ namespace chargelab {
                     &LimitChangeSignificance,
                     &LocalAuthorizeOffline,
                     &LocalPreAuthorize,
+                    &LogMaxRetainedBytes,
                     &LogStreamingEnabled,
                     &MaxChargingProfilesInstalled,
                     &MeterValuesAlignedData,

@@ -67,9 +67,6 @@ namespace chargelab {
 
     class GetLogsModule : public ServiceStatefulGeneral {
     private:
-        // Note: this is the decompressed size of the dropped records
-        static constexpr int kTargetDroppedLogMessageBytes = 1024;
-        static constexpr int kMaxRetainedLogMessagesBytes = 2*1024;
         static constexpr int kUploadStepMaxTimeMillis = 100;
         static constexpr int kPriorityLogStatusNotification = 100;
         static constexpr int kQueueReportFrequencySeconds = 10;

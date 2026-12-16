@@ -101,16 +101,9 @@ void GetLogsModule::flushLogMessages() {
         });
     }
 
-    while (log_queue_.totalBytes() > kMaxRetainedLogMessagesBytes) {
-        std::size_t total_removed = 0;
-        log_queue_.removeIf([&] (std::string_view const& text, detail::LogLine const&) {
-            if (total_removed > kTargetDroppedLogMessageBytes)
-                return false;
-
-            total_removed += text.size();
-            return true;
-        });
-    }
+    // Note: LogMaxRetainedBytes caps the compressed size. Whole blocks are dropped rather than
+    // individual records so trimming never has to decompress and recompress the retained history.
+    log_queue_.dropFrontBlocksUntil((std::size_t)settings_->LogMaxRetainedBytes.getValue());
 }
 
 std::optional<ocpp2_0::ResponseToRequest<ocpp2_0::GetLogResponse>>
