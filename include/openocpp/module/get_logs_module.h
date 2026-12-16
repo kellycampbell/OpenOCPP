@@ -9,6 +9,7 @@
 #include "openocpp/common/log_message_queue.h"
 #include "openocpp/common/serialization.h"
 #include "openocpp/common/compressed_queue.h"
+#include "openocpp/common/staggered_report_timer.h"
 
 #include <atomic>
 #include <cstdint>
@@ -116,7 +117,6 @@ namespace chargelab {
         // being written one line (and one TLS record) at a time.
         static constexpr std::size_t kUploadWriteChunkBytes = 4*1024;
         static constexpr int kPriorityLogStatusNotification = 100;
-        static constexpr int kQueueReportFrequencySeconds = 10;
 
         // Note: the log buffer is one block allocated once up front (from PSRAM on ESP32) because it
         // is written from the logging callback, which runs on arbitrary tasks and must not allocate.
@@ -172,7 +172,8 @@ namespace chargelab {
         // The upload attempt in progress, if any. Only touched from the OCPP task.
         std::shared_ptr<detail::UploadJob> upload_job_ = nullptr;
         std::thread upload_thread_;
-        std::optional<SteadyPointMillis> last_queue_size_report_ = std::nullopt;
+        // Slot 1 of 4: see DiagnosticReportIntervalSeconds.
+        StaggeredReportTimer queue_size_report_timer_ {1};
         using LogBuffer = LogMessageQueue;
 
         LogBuffer log_buffer_ {kLogBufferBytes, kMaxLogLineBytes};

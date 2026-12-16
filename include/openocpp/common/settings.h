@@ -2012,6 +2012,21 @@ namespace chargelab {
                 [](auto const& value) {return value >= 16*1024 && value <= 1024*1024;}
         };
 
+        // How often the periodic status lines (free heap, log queue size, disk usage, smart charging
+        // journal capacity) are logged. Takes effect without a reboot.
+        SettingInt DiagnosticReportIntervalSeconds {
+                []() {
+                    return SettingMetadata {
+                            "DiagnosticReportIntervalSeconds",
+                            SettingConfig::rwPolicy(),
+                            DeviceModel1_6 {"DiagnosticReportIntervalSeconds"},
+                            DeviceModel2_0 {{"CustomizationCtrlr"}, {"DiagnosticReportIntervalSeconds"}, {"s", ocpp2_0::DataEnumType::kinteger}},
+                            std::to_string(30)
+                    };
+                },
+                [](auto const& value) {return value >= 1 && value <= 24*60*60;}
+        };
+
         SettingString ActiveFirmwareSlotId {
                 []() {
                     return SettingMetadata {
@@ -3382,6 +3397,7 @@ namespace chargelab {
                     &LimitChangeSignificance,
                     &LocalAuthorizeOffline,
                     &LocalPreAuthorize,
+                    &DiagnosticReportIntervalSeconds,
                     &LogMaxRetainedBytes,
                     &LogStreamingEnabled,
                     &MaxChargingProfilesInstalled,

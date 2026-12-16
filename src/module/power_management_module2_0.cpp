@@ -555,14 +555,9 @@ PowerManagementModule2_0::onClearChargingProfileReqInternal(const ocpp2_0::Clear
 }
 
 void PowerManagementModule2_0::reportJournalCapacity() {
-    auto const now = system_->steadyClockNow();
-    if (last_reported_journal_capacity_.has_value()) {
-        auto const delta = now - last_reported_journal_capacity_.value();
-        if (delta / 1000 < kJournalCapacityReportFrequencySeconds)
-            return;
+    if (!journal_capacity_report_timer_.isDue(system_->steadyClockNow(), settings_->DiagnosticReportIntervalSeconds.getValue())) {
+        return;
     }
-
-    last_reported_journal_capacity_ = now;
     CHARGELAB_LOG_MESSAGE(info) << "Current journal capacity: " << currentJournalCapacityBytes() << " bytes";
 }
 

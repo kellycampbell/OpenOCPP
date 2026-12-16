@@ -194,14 +194,9 @@ GetLogsModule::onTriggerMessageReq(const ocpp2_0::TriggerMessageRequest &req) {
 }
 
 void GetLogsModule::reportQueueSize() {
-    auto const now = platform_->steadyClockNow();
-    if (last_queue_size_report_.has_value()) {
-        auto const delta = now - last_queue_size_report_.value();
-        if (delta < kQueueReportFrequencySeconds*1000)
-            return;
+    if (!queue_size_report_timer_.isDue(platform_->steadyClockNow(), settings_->DiagnosticReportIntervalSeconds.getValue())) {
+        return;
     }
-
-    last_queue_size_report_ = now;
 
     auto const dropped = log_buffer_.takeDropped();
     if (dropped > 0) {
