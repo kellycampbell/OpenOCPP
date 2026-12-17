@@ -42,10 +42,13 @@ GetLogsModule::GetLogsModule(
 #endif
         // Note: lines forwarded from other ESP-IDF components carry their log tag as the component,
         // which is the only way to tell them apart from the OCPP stack's own lines in the upload.
-        if (!metadata.component.empty() && prefix_length < sizeof(prefix_buffer) - 1) {
+        // The OCPP stack's own lines have no component and are tagged with the emitting function
+        // instead, matching the "[function]" prefix on the console.
+        std::string_view const tag = metadata.component.empty() ? metadata.function : metadata.component;
+        if (!tag.empty() && prefix_length < sizeof(prefix_buffer) - 1) {
             appendPrefix(std::snprintf(
                     prefix_buffer + prefix_length, sizeof(prefix_buffer) - prefix_length, "[%.*s] ",
-                    (int)metadata.component.size(), metadata.component.data()
+                    (int)tag.size(), tag.data()
             ));
         }
         std::string_view const prefix {prefix_buffer, prefix_length};
