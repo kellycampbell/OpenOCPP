@@ -60,9 +60,24 @@ namespace chargelab {
             return value;
         }
 
+        // The handler's module list: the built-in modules, then extra_modules, then the fallback.
+        std::vector<std::shared_ptr<AbstractModuleInterface>> withExtraModules(
+                std::vector<std::shared_ptr<AbstractModuleInterface>> modules,
+                std::vector<std::shared_ptr<AbstractModuleInterface>> const& extra_modules
+        ) {
+            for (auto const& module : extra_modules)
+                modules.push_back(notNull(module));
+            modules.push_back(notNull(fallback_module));
+            return modules;
+        }
+
+        // extra_modules are the integrator's own modules (e.g. vendor DataTransfer handlers).
+        // They're consulted for both protocol versions, after the built-in modules and before
+        // the fallback module, which would otherwise answer anything they handle.
         StandardCharger(
                 std::shared_ptr<PlatformInterface> platform_interface,
-                std::shared_ptr<StationInterface> station_interface
+                std::shared_ptr<StationInterface> station_interface,
+                std::vector<std::shared_ptr<AbstractModuleInterface>> const& extra_modules = {}
         )
                 : platform(std::move(platform_interface)),
                   station(std::move(station_interface))
@@ -119,7 +134,7 @@ namespace chargelab {
             message_handler1_6 = std::make_shared<ocpp1_6::OcppMessageHandler>(
                     notNull(settings),
                     notNull(platform),
-                    std::vector<std::shared_ptr<AbstractModuleInterface>> {
+                    withExtraModules({
                             notNull(platform),
                             notNull(boot_notification_module),
                             notNull(heartbeat_module),
@@ -131,9 +146,8 @@ namespace chargelab {
                             notNull(firmware_update_module),
                             notNull(get_logs_module),
                             notNull(power_management_module1_6),
-                            notNull(transaction_module1_6),
-                            notNull(fallback_module)
-                    },
+                            notNull(transaction_module1_6)
+                    }, extra_modules),
                     // TODO: Get rid of this lambda; more expensive than a pointer? Also less clear what's being invoked at the call-site.
                     [this]() { return boot_notification_module->registrationComplete(); }
             );
@@ -167,7 +181,7 @@ namespace chargelab {
             message_handler2_0 = std::make_shared<ocpp2_0::OcppMessageHandler>(
                     notNull(settings),
                     notNull(platform),
-                    std::vector<std::shared_ptr<AbstractModuleInterface>> {
+                    withExtraModules({
                             platform,
                             boot_notification_module,
                             heartbeat_module,
@@ -180,9 +194,8 @@ namespace chargelab {
                             get_logs_module,
                             power_management_module2_0,
                             transaction_module2_0,
-                            temperature_stream_module,
-                            fallback_module
-                    },
+                            temperature_stream_module
+                    }, extra_modules),
                     // TODO: As above; remove this?
                     [this]() { return boot_notification_module->registrationComplete(); }
             );
