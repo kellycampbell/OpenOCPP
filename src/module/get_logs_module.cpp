@@ -5,10 +5,59 @@
 #include <ctime>
 
 #if defined(ESP_PLATFORM)
+#include "esp_heap_caps.h"
 #include "esp_pthread.h"
 #endif
 
 namespace chargelab {
+
+#if defined(ESP_PLATFORM)
+bool detail::UploadThread::start(std::function<void()> fn) {
+    join();
+
+    // Note: pthread_create returns an error rather than throwing like std::thread. It takes the
+    // stack size, priority and stack memory from the calling thread's esp_pthread config.
+    auto* const heap_fn = new std::function<void()>(std::move(fn));
+    auto const entry = [](void* arg) -> void* {
+        std::unique_ptr<std::function<void()>> const owned {static_cast<std::function<void()>*>(arg)};
+        (*owned)();
+        return nullptr;
+    };
+    if (pthread_create(&thread_, nullptr, entry, heap_fn) != 0) {
+        delete heap_fn;
+        return false;
+    }
+    started_ = true;
+    return true;
+}
+
+bool detail::UploadThread::joinable() const {
+    return started_;
+}
+
+void detail::UploadThread::join() {
+    if (started_) {
+        pthread_join(thread_, nullptr);
+        started_ = false;
+    }
+}
+#else
+bool detail::UploadThread::start(std::function<void()> fn) {
+    join();
+    thread_ = std::thread(std::move(fn));
+    return true;
+}
+
+bool detail::UploadThread::joinable() const {
+    return thread_.joinable();
+}
+
+void detail::UploadThread::join() {
+    if (thread_.joinable()) {
+        thread_.join();
+    }
+}
+#endif
 
 GetLogsModule::GetLogsModule(
         std::shared_ptr<PlatformInterface> platform,
@@ -270,25 +319,45 @@ void GetLogsModule::startUploadAttempt() {
 
     upload_job_ = job;
 
+    auto const run = [platform = platform_, job]() {
+        runUploadJob(platform, job);
+    };
+
 #if defined(ESP_PLATFORM)
-    // Note: std::thread takes its stack size and priority from the calling thread's pthread
-    // config, so set it for this thread only and put the defaults back afterwards. Priority 0
+    // Note: the thread takes its stack size, priority and stack memory from the calling thread's
+    // pthread config, so set it for this thread only and put the defaults back afterwards. Priority 0
     // matches the OCPP and EVSE tasks, so decompressing the log doesn't starve them.
+    //
+    // The stack goes in PSRAM because internal RAM is scarce: a 10 KB internal block isn't always
+    // free, and failing to start the upload over it is worse than a slower stack. That's safe here
+    // because the worker only renders lines and writes to the connection; it never writes flash,
+    // which a task with its stack in PSRAM must not do.
     auto config = esp_pthread_get_default_config();
     config.stack_size = kUploadTaskStackBytes;
     config.prio = 0;
     config.thread_name = "LOG_UPLOAD";
+    config.stack_alloc_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
     esp_pthread_set_cfg(&config);
-#endif
 
-    upload_thread_ = std::thread([platform = platform_, job]() {
-        runUploadJob(platform, job);
-    });
+    bool started = upload_thread_.start(run);
+    if (!started) {
+        // Note: no PSRAM, or none free.
+        config.stack_alloc_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+        esp_pthread_set_cfg(&config);
+        started = upload_thread_.start(run);
+    }
 
-#if defined(ESP_PLATFORM)
     auto const defaults = esp_pthread_get_default_config();
     esp_pthread_set_cfg(&defaults);
+#else
+    bool const started = upload_thread_.start(run);
 #endif
+
+    if (!started) {
+        // Note: counted as a failed attempt in finishUploadAttempt(), so the request's retries apply.
+        CHARGELAB_LOG_MESSAGE(error) << "Couldn't start the log upload thread (out of memory)";
+        job->result = detail::UploadJob::Result::kStartFailed;
+    }
 }
 
 void GetLogsModule::finishUploadAttempt() {

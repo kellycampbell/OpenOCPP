@@ -13,8 +13,14 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
+
+#if defined(ESP_PLATFORM)
+#include <pthread.h>
+#else
 #include <thread>
+#endif
 
 namespace chargelab {
     namespace detail {
@@ -85,6 +91,8 @@ namespace chargelab {
                 kSendFailed,
                 kPermissionDenied,
                 kBadStatus,
+                // The worker thread couldn't be created (no memory for its stack).
+                kStartFailed,
             };
 
             // Inputs
@@ -105,6 +113,36 @@ namespace chargelab {
             // Set by the OCPP task to stop the worker early (a newer GetLog request, or shutdown).
             std::atomic<bool> cancel {false};
             std::atomic<Result> result {Result::kRunning};
+        };
+
+        /**
+         * The upload worker thread. std::thread throws when the thread can't be created, and on
+         * ESP-IDF, built without exceptions, that aborts the whole firmware; start() reports the
+         * failure instead. Not thread safe: only used from the OCPP task.
+         */
+        class UploadThread {
+        public:
+            UploadThread() = default;
+            UploadThread(UploadThread const&) = delete;
+            UploadThread& operator=(UploadThread const&) = delete;
+
+            ~UploadThread() {
+                join();
+            }
+
+            // Returns false, and runs nothing, if the thread couldn't be created.
+            bool start(std::function<void()> fn);
+
+            [[nodiscard]] bool joinable() const;
+            void join();
+
+        private:
+#if defined(ESP_PLATFORM)
+            pthread_t thread_ {};
+            bool started_ = false;
+#else
+            std::thread thread_;
+#endif
         };
     }
 
@@ -171,7 +209,7 @@ namespace chargelab {
         std::optional<detail::UploadState> operation_ = std::nullopt;
         // The upload attempt in progress, if any. Only touched from the OCPP task.
         std::shared_ptr<detail::UploadJob> upload_job_ = nullptr;
-        std::thread upload_thread_;
+        detail::UploadThread upload_thread_;
         // Slot 1 of 4: see DiagnosticReportIntervalSeconds.
         StaggeredReportTimer queue_size_report_timer_ {1};
         using LogBuffer = LogMessageQueue;
