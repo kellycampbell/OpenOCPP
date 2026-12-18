@@ -7,6 +7,7 @@
 #include "openocpp/common/settings.h"
 #include "openocpp/common/logging.h"
 #include "openocpp/common/operation_holder.h"
+#include "openocpp/common/event_id.h"
 
 #include <utility>
 #include <set>
@@ -19,6 +20,16 @@ namespace chargelab {
             std::optional<ocpp1_6::StatusNotificationReq> last_reported_status1_6 = std::nullopt;
             bool current_plug_was_charging = false;
             bool force_update = false;
+
+            // The 2.0.1 Connector.Problem event last delivered for this connector (see
+            // reportFaultEvent2_0()): its eventId, techCode and techInfo, or nullopt when the
+            // connector isn't reported as faulted.
+            struct FaultEvent {
+                int event_id {};
+                std::optional<std::string> tech_code;
+                std::optional<std::string> tech_info;
+            };
+            std::optional<FaultEvent> reported_fault2_0 = std::nullopt;
         };
     }
 
@@ -74,6 +85,12 @@ namespace chargelab {
 
     private:
         void advanceConnectorState(detail::ReportedConnectorStatus& reported, charger::ConnectorStatus const& current);
+        void reportFaultEvent2_0(
+                ocpp2_0::OcppRemote &remote,
+                ocpp2_0::EVSEType const& evse,
+                detail::ReportedConnectorStatus& reported,
+                charger::ConnectorStatus const& current
+        );
         void saveInoperativeConnectors();
         void loadInoperativeConnectors();
         ocpp2_0::ConnectorStatusEnumType getStatus2_0(ocpp2_0::EVSEType const& evse, charger::ConnectorStatus const& status);

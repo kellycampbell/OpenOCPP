@@ -5,6 +5,7 @@
 #include "openocpp/protocol/ocpp2_0/types/event_data_type.h"
 #include "openocpp/module/common_templates.h"
 #include "openocpp/common/settings.h"
+#include "openocpp/common/event_id.h"
 #include "openocpp/helpers/string.h"
 #include "openocpp/interface/component/system_interface.h"
 
@@ -144,7 +145,6 @@ namespace chargelab {
         int monitoring_level_ = 9;
 
         std::vector<ocpp2_0::EventDataType> pending_events_ {};
-        int next_event_id_ = 1;
 
         static constexpr std::size_t kMaxVariableMonitors = 64;
     };

@@ -184,7 +184,7 @@ void ConfigurationModule::raiseMonitorEvent(
         return;
 
     ocpp2_0::EventDataType event {};
-    event.eventId = next_event_id_++;
+    event.eventId = nextNotifyEventId();
     event.timestamp = {system_->systemClockNow()};
     event.trigger = (monitor.type == ocpp2_0::MonitorEnumType::kDelta)
             ? ocpp2_0::EventTriggerEnumType::kDelta

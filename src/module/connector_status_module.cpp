@@ -94,6 +94,7 @@ void ConnectorStatusModule::runStep(ocpp2_0::OcppRemote &remote) {
         auto& reported_status = reported_status_[entry.first];
         advanceConnectorState(reported_status, current_state.value());
         auto current_status = getStatus2_0(entry.first, current_state.value());
+        reportFaultEvent2_0(remote, entry.first, reported_status, current_state.value());
 
         if (pending_connector_status_req_.operationInProgress())
             continue;
@@ -116,6 +117,71 @@ void ConnectorStatusModule::runStep(ocpp2_0::OcppRemote &remote) {
                 settings_->DefaultMessageTimeout.getValue(),
                 remote.sendStatusNotificationReq(pending_connector_status_update2_0_->second)
         );
+    }
+}
+
+// A 2.0.1 StatusNotification carries only the connector status, so a bare Faulted tells the CSMS
+// nothing about why. Report the fault as a HardWiredNotification NotifyEvent on Connector.Problem,
+// carrying the station's techCode/techInfo (FaultedStatus2_0): actualValue "true" when a fault
+// appears or its details change (with cause pointing at the event it replaces), then actualValue
+// "false" with cleared set once the connector is no longer faulted. A send that fails is retried
+// on the next step.
+void ConnectorStatusModule::reportFaultEvent2_0(
+        ocpp2_0::OcppRemote &remote,
+        ocpp2_0::EVSEType const& evse,
+        detail::ReportedConnectorStatus& reported,
+        charger::ConnectorStatus const& current
+) {
+    bool const faulted = current.faulted_status.has_value();
+    std::optional<std::string> tech_code;
+    std::optional<std::string> tech_info;
+    if (faulted) {
+        tech_code = current.faulted_status->status2_0.techCode;
+        tech_info = current.faulted_status->status2_0.techInfo;
+    }
+
+    auto const& last = reported.reported_fault2_0;
+    if (!faulted && !last.has_value())
+        return;
+    if (faulted && last.has_value() && last->tech_code == tech_code && last->tech_info == tech_info)
+        return;
+
+    ocpp2_0::EventDataType event {};
+    event.eventId = nextNotifyEventId();
+    event.timestamp = {platform_->systemClockNow()};
+    event.trigger = ocpp2_0::EventTriggerEnumType::kAlerting;
+    event.eventNotificationType = ocpp2_0::EventNotificationEnumType::kHardWiredNotification;
+    event.component = ocpp2_0::ComponentType {std::string("Connector"), std::nullopt, evse};
+    event.variable = ocpp2_0::VariableType {std::string("Problem"), std::nullopt};
+    if (last.has_value())
+        event.cause = last->event_id;
+
+    // When clearing, repeat the details of the fault that cleared.
+    auto const& code = faulted ? tech_code : last->tech_code;
+    auto const& info = faulted ? tech_info : last->tech_info;
+    if (code.has_value())
+        event.techCode = ocpp2_0::StringPrimitive<50> {code->substr(0, 50)};
+    if (info.has_value())
+        event.techInfo = ocpp2_0::StringPrimitive<500> {info->substr(0, 500)};
+    event.actualValue = ocpp2_0::StringPrimitive<2500> {std::string(faulted ? "true" : "false")};
+    event.cleared = !faulted;
+
+    ocpp2_0::NotifyEventRequest request {
+            {platform_->systemClockNow()},
+            false,
+            0,
+            {event}
+    };
+    if (!remote.sendNotifyEventReq(request).has_value())
+        return;
+
+    CHARGELAB_LOG_MESSAGE(info) << "Reported connector " << evse << " problem "
+                                << (faulted ? "raised" : "cleared") << ": "
+                                << code.value_or("") << " " << info.value_or("");
+    if (faulted) {
+        reported.reported_fault2_0 = detail::ReportedConnectorStatus::FaultEvent {event.eventId, tech_code, tech_info};
+    } else {
+        reported.reported_fault2_0 = std::nullopt;
     }
 }
 

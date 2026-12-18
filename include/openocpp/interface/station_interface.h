@@ -33,7 +33,14 @@ namespace chargelab {
             // an in-progress transaction (e.g. GroundFault, OvercurrentFault, PowerQuality). Left unset
             // falls back to a generic reason (StoppedByEV) when a transaction has to be stopped.
             std::optional<ocpp2_0::ReasonEnumType> reason;
-            CHARGELAB_JSON_INTRUSIVE(FaultedStatus2_0, reason)
+            // 2.0.1 StatusNotification has no room for fault details, so ConnectorStatusModule raises
+            // a HardWiredNotification NotifyEvent (Connector.Problem) carrying these as its
+            // techCode (at most 50 chars, e.g. "GroundFault") and techInfo (at most 500 chars, free
+            // vendor detail). A new event goes out whenever either changes, and a cleared one once
+            // the connector is no longer faulted, so keep them stable while the fault is.
+            std::optional<std::string> techCode;
+            std::optional<std::string> techInfo;
+            CHARGELAB_JSON_INTRUSIVE(FaultedStatus2_0, reason, techCode, techInfo)
         };
 
         struct FaultedStatus {
