@@ -168,6 +168,17 @@ namespace chargelab {
         bool include_in_save_;
     };
 
+    // Settings whose values are secrets and must never be logged: any whose id contains "Password"
+    // (BasicAuthPassword, WifiPassword).
+    inline bool IsSecretSettingId(std::string_view id) {
+        return id.find("Password") != std::string_view::npos;
+    }
+
+    // What to log for a setting's value: the value itself, or "<hidden>" for a secret.
+    inline std::string LoggableSettingValue(std::string_view id, std::string const& value) {
+        return IsSecretSettingId(id) ? std::string {"<hidden>"} : value;
+    }
+
     struct SettingMetadata {
         std::string id;
         SettingConfig config;
@@ -202,6 +213,15 @@ namespace chargelab {
 
         [[nodiscard]] std::string getId() const {
             return getMetadata().id;
+        }
+
+        [[nodiscard]] bool isSecret() const {
+            return IsSecretSettingId(getId());
+        }
+
+        // A value of this setting as it may be logged: "<hidden>" if the setting is a secret.
+        [[nodiscard]] std::string loggable(std::string const& value) const {
+            return LoggableSettingValue(getId(), value);
         }
 
         [[nodiscard]] SettingConfig getConfig() const {
@@ -476,13 +496,13 @@ namespace chargelab {
 
         bool setValue(value_type const& value) {
             if (!validator_(value)) {
-                CHARGELAB_LOG_MESSAGE(warning) << "Failed setting " << getId() << " to '" << value << "' - validation failed";
+                CHARGELAB_LOG_MESSAGE(warning) << "Failed setting " << getId() << " to '" << loggable(value) << "' - validation failed";
                 return false;
             }
 
             std::lock_guard lock{detail::SharedSettingLock::mutex_};
             if (transition_in_progress_) {
-                CHARGELAB_LOG_MESSAGE(warning) << "Failed setting " << getId() << " to '" << value << "' - a pending change was already in progress";
+                CHARGELAB_LOG_MESSAGE(warning) << "Failed setting " << getId() << " to '" << loggable(value) << "' - a pending change was already in progress";
                 return false;
             }
 
@@ -500,7 +520,7 @@ namespace chargelab {
                 if (pending_value_.has_value() && pending_value_.value() == value)
                     return true;
 
-                CHARGELAB_LOG_MESSAGE(info) << "Setting pending value for setting/transition " << getId() << "/" << transition_type_ << " to: " << value;
+                CHARGELAB_LOG_MESSAGE(info) << "Setting pending value for setting/transition " << getId() << "/" << transition_type_ << " to: " << loggable(value);
                 pending_value_ = value;
                 setModified(true);
                 return true;
@@ -522,7 +542,7 @@ namespace chargelab {
             if (!pending_value_.has_value())
                 return false;
 
-            CHARGELAB_LOG_MESSAGE(info) << "Transition was pending for " << getId() << ": " << current_value_.value() << " to " << pending_value_->value();
+            CHARGELAB_LOG_MESSAGE(info) << "Transition was pending for " << getId() << ": " << loggable(current_value_.value()) << " to " << loggable(pending_value_->value());
             return true;
         }
 
@@ -554,7 +574,7 @@ namespace chargelab {
                 current_value_ = pending_value_.value();
                 pending_value_ = std::nullopt;
                 setModified(true);
-                CHARGELAB_LOG_MESSAGE(info) << "Committing value for setting/transition " << getId() << "/" << transition_type_ << ": " << current_value_.value();
+                CHARGELAB_LOG_MESSAGE(info) << "Committing value for setting/transition " << getId() << "/" << transition_type_ << ": " << loggable(current_value_.value());
             }
         }
 
@@ -570,17 +590,17 @@ namespace chargelab {
             transition_in_progress_ = false;
             pending_value_ = std::nullopt;
             setModified(true);
-            CHARGELAB_LOG_MESSAGE(info) << "Rolling back value for setting/transition " << getId() << "/" << transition_type_ << " to: " << current_value_.value();
+            CHARGELAB_LOG_MESSAGE(info) << "Rolling back value for setting/transition " << getId() << "/" << transition_type_ << " to: " << loggable(current_value_.value());
         }
 
         bool forceValue(std::string const& value) {
             if (!validator_(value)) {
-                CHARGELAB_LOG_MESSAGE(warning) << "Failed setting " << getId() << " to '" << value << "' - validation failed";
+                CHARGELAB_LOG_MESSAGE(warning) << "Failed setting " << getId() << " to '" << loggable(value) << "' - validation failed";
                 return false;
             }
 
             std::lock_guard lock{detail::SharedSettingLock::mutex_};
-            CHARGELAB_LOG_MESSAGE(info) << "Forcing value for setting " << getId() << " to: " << value;
+            CHARGELAB_LOG_MESSAGE(info) << "Forcing value for setting " << getId() << " to: " << loggable(value);
             current_value_ = value;
             pending_value_ = std::nullopt;
             transition_in_progress_ = false;
@@ -3689,13 +3709,13 @@ namespace chargelab {
                                 p->setLoadedFromStorage(true);
                             }
 
-                            CHARGELAB_LOG_MESSAGE(info) << "Load settings: " << record;
+                            CHARGELAB_LOG_MESSAGE(info) << "Load settings: " << record.key << " = " << p->loggable(record.value);
                             loaded_setting = true;
                             break;
                         }
 
                         if (!loaded_setting) {
-                            CHARGELAB_LOG_MESSAGE(warning) << "Unrecognised entry in saved settings: " << record;
+                            CHARGELAB_LOG_MESSAGE(warning) << "Unrecognised entry in saved settings: " << record.key << " = " << LoggableSettingValue(record.key, record.value);
                         }
                     }
 
