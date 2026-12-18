@@ -55,6 +55,7 @@ std::unordered_map<int, ocpp1_6::ChargePointStatus> ConnectorStatusModule::getCh
 bool ConnectorStatusModule::setConnector0Inoperative(bool inoperative) {
     if (inoperative_connectors_[std::nullopt] != inoperative) {
         inoperative_connectors_[std::nullopt] = inoperative;
+        station_inoperative_for_update_ = inoperative;
         return true;
     }
     return false;
@@ -99,9 +100,10 @@ void ConnectorStatusModule::runStep(ocpp2_0::OcppRemote &remote) {
         if (pending_connector_status_req_.operationInProgress())
             continue;
 
-        auto custom_data = getStatusCustomData2_0(current_state.value());
+        auto custom_data = getStatusCustomData2_0(entry.first, current_state.value(), current_status);
         if (!reported_status.force_update && reported_status.last_reported_status2_0.has_value()) {
-            // A change in fault details alone is resent too, so the CSMS sees the current ones.
+            // A change in customData alone (fault details, unavailable reason) is resent too, so
+            // the CSMS sees the current ones.
             if (current_status == reported_status.last_reported_status2_0->connectorStatus
                 && custom_data == reported_status.last_reported_status2_0->customData)
                 continue;
@@ -124,12 +126,45 @@ void ConnectorStatusModule::runStep(ocpp2_0::OcppRemote &remote) {
     }
 }
 
-// The customData for a 2.0.1 StatusNotification: a Faulted connector's techCode/techInfo, when the
-// station gives a vendorId to file them under (FaultedStatus2_0::vendorId). Non-standard, so a
-// CSMS may well ignore it; the Connector.Problem NotifyEvent below is the standard report.
+// The customData for a 2.0.1 StatusNotification, when the station gives a vendorId to file it
+// under. Non-standard, so a CSMS may well ignore it.
+//  - Faulted: the fault's techCode/techInfo, under FaultedStatus2_0::vendorId. The
+//    Connector.Problem NotifyEvent below is the standard report of the same.
+//  - Unavailable: the reason, under StationInterface::getUnavailableDataVendorId(). Checked in
+//    the same order as getStatus2_0(), so it's the reason that decided the status. The
+//    Inoperative* reasons only ever mean a CSMS ChangeAvailability: the station made Inoperative
+//    for a firmware update (setConnector0Inoperative()) is FirmwareUpdate.
 std::optional<ocpp2_0::StatusNotificationCustomData>
-ConnectorStatusModule::getStatusCustomData2_0(charger::ConnectorStatus const& current) {
-    if (!current.faulted_status.has_value())
+ConnectorStatusModule::getStatusCustomData2_0(
+        ocpp2_0::EVSEType const& evse,
+        charger::ConnectorStatus const& current,
+        ocpp2_0::ConnectorStatusEnumType status
+) {
+    if (status == ocpp2_0::ConnectorStatusEnumType::kUnavailable) {
+        auto const vendor_id = station_->getUnavailableDataVendorId();
+        if (!vendor_id.has_value())
+            return std::nullopt;
+
+        std::optional<std::string> reason;
+        if (!current.connector_available) {
+            reason = current.unavailable_reason;
+        } else if (inoperative_connectors_[std::nullopt]) {
+            reason = station_inoperative_for_update_ ? "FirmwareUpdate" : "InoperativeStation";
+        } else if (inoperative_connectors_[ocpp2_0::EVSEType {evse.id}]) {
+            reason = "InoperativeEvse";
+        } else if (inoperative_connectors_[evse]) {
+            reason = "InoperativeConnector";
+        }
+        if (!reason.has_value())
+            return std::nullopt;
+
+        ocpp2_0::StatusNotificationCustomData result {};
+        result.vendorId = ocpp2_0::StringPrimitive<255> {vendor_id->substr(0, 255)};
+        result.reason = ocpp2_0::StringPrimitive<50> {reason->substr(0, 50)};
+        return result;
+    }
+
+    if (status != ocpp2_0::ConnectorStatusEnumType::kFaulted || !current.faulted_status.has_value())
         return std::nullopt;
 
     auto const& faulted = current.faulted_status->status2_0;
@@ -292,11 +327,15 @@ void ConnectorStatusModule::runStep(ocpp1_6::OcppRemote &remote) {
             request.info = faulted.info;
             request.vendorId = faulted.vendorId;
             request.vendorErrorCode = faulted.vendorErrorCode;
+        } else if (current_status == ocpp1_6::ChargePointStatus::kUnavailable) {
+            request.info = getUnavailableReason1_6(entry.first, current_state.value());
         }
 
         if (!reported_status.force_update && reported_status.last_reported_status1_6.has_value()) {
             auto const& last = reported_status.last_reported_status1_6.value();
-            if (request.status == last.status && request.errorCode == last.errorCode && request.vendorId == last.vendorId && request.vendorErrorCode == last.vendorErrorCode)
+            // info is compared too, so a new fault name or unavailable reason is resent.
+            if (request.status == last.status && request.errorCode == last.errorCode && request.info == last.info
+                && request.vendorId == last.vendorId && request.vendorErrorCode == last.vendorErrorCode)
                 continue;
         }
 
@@ -445,6 +484,9 @@ ConnectorStatusModule::onChangeAvailabilityReq(const ocpp2_0::ChangeAvailability
             inoperative_connectors_[req.evse] = true;
             break;
     }
+    // The station's availability is now the CSMS's choice, even if an update had set it.
+    if (!req.evse.has_value())
+        station_inoperative_for_update_ = false;
 
     bool charging = false;
     for (auto const& entry : metadata) {
@@ -477,6 +519,10 @@ void ConnectorStatusModule::saveInoperativeConnectors() {
     char const* ifs = "";
     for (auto const& x : inoperative_connectors_) {
         if (!x.second)
+            continue;
+        // A firmware update's hold on the station is temporary; saving it would leave the station
+        // Inoperative after the update's own reboot.
+        if (!x.first.has_value() && station_inoperative_for_update_)
             continue;
 
         result += ifs;
@@ -556,6 +602,22 @@ std::string ConnectorStatusModule::getChargingState(std::optional<charger::Conne
     if (status->suspended_by_vehicle)
         return "SuspendedEV";
     return "Charging";
+}
+
+// Why an Unavailable 1.6 connector is unavailable, for StatusNotification's info: the same reasons
+// as the 2.0.1 customData (see getStatusCustomData2_0()), checked in getStatus1_6()'s order, which
+// puts ChangeAvailability ahead of the station's own availability and has no EVSE level.
+std::optional<ocpp1_6::CiString50Type> ConnectorStatusModule::getUnavailableReason1_6(
+        ocpp2_0::EVSEType const& evse,
+        charger::ConnectorStatus const& current
+) {
+    if (inoperative_connectors_[std::nullopt])
+        return ocpp1_6::CiString50Type {std::string(station_inoperative_for_update_ ? "FirmwareUpdate" : "InoperativeStation")};
+    if (inoperative_connectors_[evse])
+        return ocpp1_6::CiString50Type {std::string("InoperativeConnector")};
+    if (!current.connector_available && current.unavailable_reason.has_value())
+        return ocpp1_6::CiString50Type {current.unavailable_reason->substr(0, 50)};
+    return std::nullopt;
 }
 
 ocpp1_6::ChargePointStatus ConnectorStatusModule::getStatus1_6(ocpp2_0::EVSEType const& evse, charger::ConnectorStatus const& current, bool was_charging) {

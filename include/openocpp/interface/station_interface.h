@@ -67,8 +67,12 @@ namespace chargelab {
             // control protocol currently in use, e.g. "CPPWM", "ISO15118", "CHAdeMO", "Uncontrolled",
             // "Undetermined", "Unknown". Left unset to report "Undetermined".
             std::optional<std::string> charge_protocol = std::nullopt;
+            // Why connector_available is false (at most 50 chars, e.g. "FirmwareUpdate"): the info
+            // of an Unavailable 1.6 StatusNotification, and the reason in an Unavailable 2.0.1 one's
+            // customData (see StationInterface::getUnavailableDataVendorId()).
+            std::optional<std::string> unavailable_reason = std::nullopt;
             CHARGELAB_JSON_INTRUSIVE(ConnectorStatus, connector_available, vehicle_connected, charging_enabled, suspended_by_vehicle,
-                                     suspended_by_charger, faulted_status, charge_protocol)
+                                     suspended_by_charger, faulted_status, charge_protocol, unavailable_reason)
         };
 
         struct ConnectorMetadata {
@@ -193,6 +197,18 @@ namespace chargelab {
          * @return true if a firmware update is in progress
          */
         virtual bool isFirmwareUpdateInProgress() { return false; }
+
+        /**
+         * The vendorId to put on an Unavailable 2.0.1 StatusNotification's customData, which then
+         * says why the connector is unavailable: {vendorId, reason}. reason is the station's
+         * ConnectorStatus::unavailable_reason when it reported connector_available false (left
+         * off if it gave none), InoperativeStation, InoperativeEvse or InoperativeConnector when
+         * a CSMS ChangeAvailability made it so, or FirmwareUpdate while an OCPP UpdateFirmware
+         * holds the station Inoperative. Default nullopt leaves customData off.
+         *
+         * @return the vendorId, at most 255 chars, e.g. "com.example.unavailableData"
+         */
+        virtual std::optional<std::string> getUnavailableDataVendorId() { return std::nullopt; }
 
         /**
          * Enables/disables charging on a particular connector.

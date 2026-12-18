@@ -11,13 +11,15 @@
 
 namespace chargelab::ocpp2_0 {
     // The customData (CustomDataType) we put on a StatusNotification: vendorId is the one property
-    // the spec requires, the rest are ours. Carries the fault details of a Faulted connector, which
-    // the standard message has no fields for (same values as the Connector.Problem NotifyEvent).
+    // the spec requires, the rest are ours. Says what the standard message has no fields for: a
+    // Faulted connector's fault details (techCode/techInfo, same values as the Connector.Problem
+    // NotifyEvent), or why an Unavailable one is unavailable (reason).
     struct StatusNotificationCustomData {
         StringPrimitive<255> vendorId {};
         std::optional<StringPrimitive<50>> techCode {};
         std::optional<StringPrimitive<500>> techInfo {};
-        CHARGELAB_JSON_INTRUSIVE(StatusNotificationCustomData, vendorId, techCode, techInfo)
+        std::optional<StringPrimitive<50>> reason {};
+        CHARGELAB_JSON_INTRUSIVE(StatusNotificationCustomData, vendorId, techCode, techInfo, reason)
     };
 
     struct StatusNotificationRequest {

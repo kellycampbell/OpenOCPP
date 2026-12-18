@@ -53,6 +53,9 @@ namespace chargelab {
         bool getResetReasonHard() const;
         void setPendingStartRequests(std::vector<std::optional<ocpp2_0::EVSEType>> const& pending);
         std::unordered_map<int, ocpp1_6::ChargePointStatus> getChargePointStatus1_6();
+        // Makes the whole station Inoperative (or Operative again) for the length of a firmware
+        // update; returns whether that changed anything. Not saved, and reported with reason
+        // FirmwareUpdate rather than InoperativeStation, which means a CSMS ChangeAvailability.
         bool setConnector0Inoperative(bool inoperative);
 
     private:
@@ -85,7 +88,11 @@ namespace chargelab {
 
     private:
         void advanceConnectorState(detail::ReportedConnectorStatus& reported, charger::ConnectorStatus const& current);
-        std::optional<ocpp2_0::StatusNotificationCustomData> getStatusCustomData2_0(charger::ConnectorStatus const& current);
+        std::optional<ocpp2_0::StatusNotificationCustomData> getStatusCustomData2_0(
+                ocpp2_0::EVSEType const& evse,
+                charger::ConnectorStatus const& current,
+                ocpp2_0::ConnectorStatusEnumType status
+        );
         void reportFaultEvent2_0(
                 ocpp2_0::OcppRemote &remote,
                 ocpp2_0::EVSEType const& evse,
@@ -96,6 +103,7 @@ namespace chargelab {
         void loadInoperativeConnectors();
         ocpp2_0::ConnectorStatusEnumType getStatus2_0(ocpp2_0::EVSEType const& evse, charger::ConnectorStatus const& status);
         ocpp1_6::ChargePointStatus getStatus1_6(ocpp2_0::EVSEType const& evse, charger::ConnectorStatus const& current, bool was_charging);
+        std::optional<ocpp1_6::CiString50Type> getUnavailableReason1_6(ocpp2_0::EVSEType const& evse, charger::ConnectorStatus const& current);
 
         // Maps a connector's live status onto the EVSE component's ChargingState device model
         // variable (OCPP 2.1, ChargingStateEnumType), used to populate the EVSEChargingState.
@@ -125,6 +133,9 @@ namespace chargelab {
         std::optional<std::pair<chargelab::ocpp2_0::EVSEType, ocpp1_6::StatusNotificationReq>> pending_connector_status_update1_6_ = std::nullopt;
         std::map<chargelab::ocpp2_0::EVSEType, detail::ReportedConnectorStatus> reported_status_;
         std::map<std::optional<chargelab::ocpp2_0::EVSEType>, bool> inoperative_connectors_;
+        // Whether inoperative_connectors_[std::nullopt] was set by setConnector0Inoperative() (a
+        // firmware update) rather than by a ChangeAvailability, for the Unavailable reason.
+        bool station_inoperative_for_update_ = false;
         std::atomic<bool> pending_reset_ = false;
         std::atomic<bool> reset_reason_hard_ = false;   // hard reset or soft reset
         std::optional<SteadyPointMillis> last_online_ = std::nullopt;
