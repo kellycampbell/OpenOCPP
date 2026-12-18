@@ -211,6 +211,27 @@ namespace chargelab {
         virtual std::optional<std::string> getUnavailableDataVendorId() { return std::nullopt; }
 
         /**
+         * The techInfo for the cleared Connector.Problem NotifyEvent sent when a 2.0.1 fault ends
+         * (see FaultedStatus2_0). It repeats the ended fault's techCode, and by default its
+         * techInfo too; a station can add what it knows as the fault clears, e.g. readings taken
+         * then. Asked each time the event is sent, so a retried send has current values.
+         *
+         * @param evse the connector whose fault ended
+         * @param techCode the ended fault's techCode
+         * @param techInfo the ended fault's techInfo
+         * @return the techInfo to send, at most 500 chars (longer is cut)
+         */
+        virtual std::optional<std::string> getClearedFaultTechInfo(
+                ocpp2_0::EVSEType const& evse,
+                std::optional<std::string> const& techCode,
+                std::optional<std::string> const& techInfo
+        ) {
+            (void)evse;
+            (void)techCode;
+            return techInfo;
+        }
+
+        /**
          * Enables/disables charging on a particular connector.
          *
          * @param evse

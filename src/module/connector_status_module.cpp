@@ -216,9 +216,12 @@ void ConnectorStatusModule::reportFaultEvent2_0(
     if (last.has_value())
         event.cause = last->event_id;
 
-    // When clearing, repeat the details of the fault that cleared.
+    // When clearing, repeat the details of the fault that cleared, with whatever the station
+    // adds as it clears (StationInterface::getClearedFaultTechInfo()).
     auto const& code = faulted ? tech_code : last->tech_code;
-    auto const& info = faulted ? tech_info : last->tech_info;
+    std::optional<std::string> const info = faulted
+            ? tech_info
+            : station_->getClearedFaultTechInfo(evse, last->tech_code, last->tech_info);
     if (code.has_value())
         event.techCode = ocpp2_0::StringPrimitive<50> {code->substr(0, 50)};
     if (info.has_value())
