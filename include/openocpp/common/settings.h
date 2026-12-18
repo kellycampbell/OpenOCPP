@@ -2248,6 +2248,22 @@ namespace chargelab {
                 [](auto const&) {return true;}
         };
 
+        // The CSMS's variable monitors (SetVariableMonitoring), the next monitor id, and the
+        // monitoring base and level, as JSON, so they survive a reboot; see ConfigurationModule.
+        // Saved, but neither readable nor writable over OCPP.
+        SettingString VariableMonitors {
+                []() {
+                    return SettingMetadata {
+                            "VariableMonitors",
+                            SettingConfig {false, false, true, false},
+                            std::nullopt,
+                            std::nullopt,
+                            ""
+                    };
+                },
+                [](auto const&) {return true;}
+        };
+
         SettingInt InstalledV2GRootCertificateCount {
                 []() {
                     return SettingMetadata {
@@ -3466,6 +3482,7 @@ namespace chargelab {
                     &TxStartPoint,
                     &TxStopPoint,
                     &UnlockConnectorOnEVSideDisconnect,
+                    &VariableMonitors,
                     &WebSocketPingInterval,
                     &WifiHideStationAccessPointAfterSetup,
                     &WifiPassword,

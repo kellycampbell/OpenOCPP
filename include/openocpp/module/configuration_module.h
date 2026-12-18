@@ -9,11 +9,35 @@
 #include "openocpp/helpers/string.h"
 #include "openocpp/interface/component/system_interface.h"
 
+#include <algorithm>
 #include <cmath>
 #include <utility>
 #include <functional>
 
 namespace chargelab {
+    namespace detail {
+        // A variable monitor as saved in Settings::VariableMonitors: the SetVariableMonitoring
+        // fields, without the evaluation state.
+        struct SavedVariableMonitor {
+            int id {};
+            ocpp2_0::ComponentType component {};
+            ocpp2_0::VariableType variable {};
+            bool transaction {};
+            double value {};
+            ocpp2_0::MonitorEnumType type {};
+            int severity {};
+            CHARGELAB_JSON_INTRUSIVE(SavedVariableMonitor, id, component, variable, transaction, value, type, severity)
+        };
+
+        struct SavedVariableMonitoring {
+            std::vector<SavedVariableMonitor> monitors {};
+            int nextMonitorId {};
+            ocpp2_0::MonitoringBaseEnumType monitoringBase {};
+            int monitoringLevel {};
+            CHARGELAB_JSON_INTRUSIVE(SavedVariableMonitoring, monitors, nextMonitorId, monitoringBase, monitoringLevel)
+        };
+    }
+
     class ConfigurationModule : public ServiceStatefulGeneral {
     private:
         static constexpr char const* kMaskedValue = "****";
@@ -68,8 +92,8 @@ namespace chargelab {
         onSetMonitoringLevelReq(const ocpp2_0::SetMonitoringLevelRequest &request) override;
 
     private:
-        // A single variable monitor as tracked by this charging station (B08). Not yet persisted across
-        // reboots - see the TODO on monitors_ below.
+        // A single variable monitor as tracked by this charging station (B08). Saved across reboots
+        // in Settings::VariableMonitors - see saveMonitors().
         struct MonitorRecord {
             int id {};
             ocpp2_0::ComponentType component {};
@@ -95,9 +119,19 @@ namespace chargelab {
         struct MonitoredValue {
             std::string text;
             std::optional<double> numeric;
+            // Whether the variable is decimal/integer, whatever its current text: numeric stays empty
+            // when such a variable has no value (e.g. a sensor not reading), and that's no change.
+            bool numeric_type = false;
         };
 
     private:
+        // Write monitors_, next_monitor_id_, monitoring_base_ and monitoring_level_ to
+        // Settings::VariableMonitors (saved to storage by the next saveIfModified()), and read them
+        // back at startup. Monitors on a component or variable that doesn't exist (yet) are kept:
+        // ones the station registers late, like sensor readings, then start working when it does.
+        void saveMonitors();
+        void loadMonitors();
+
         void evaluateMonitors();
         std::optional<MonitoredValue> readMonitoredValue(MonitorRecord const& monitor) const;
         void raiseMonitorEvent(
@@ -137,8 +171,7 @@ namespace chargelab {
         std::optional<ocpp2_0::GetBaseReportRequest> ocpp2_0_pending_base_report_ = std::nullopt;
         std::optional<ocpp2_0::GetMonitoringReportRequest> ocpp2_0_pending_monitoring_report_ = std::nullopt;
 
-        // TODO: Persist across reboots (e.g. as a delimited-list Setting, similar to NetworkConnectionProfiles)
-        // once the monitor evaluation/NotifyEvent pipeline exists to make that worthwhile.
+        // Saved in Settings::VariableMonitors; see saveMonitors().
         std::vector<MonitorRecord> monitors_ {};
         int next_monitor_id_ = 1;
         ocpp2_0::MonitoringBaseEnumType monitoring_base_ = ocpp2_0::MonitoringBaseEnumType::kAll;

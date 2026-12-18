@@ -8,6 +8,68 @@ ConfigurationModule::ConfigurationModule(std::shared_ptr<Settings> settings, std
 {
     assert(settings_ != nullptr);
     assert(system_ != nullptr);
+    loadMonitors();
+}
+
+void ConfigurationModule::saveMonitors() {
+    detail::SavedVariableMonitoring saved {};
+    saved.nextMonitorId = next_monitor_id_;
+    saved.monitoringBase = monitoring_base_;
+    saved.monitoringLevel = monitoring_level_;
+    for (auto const& monitor : monitors_) {
+        saved.monitors.push_back(detail::SavedVariableMonitor {
+                monitor.id,
+                monitor.component,
+                monitor.variable,
+                monitor.transaction,
+                monitor.value,
+                monitor.type,
+                monitor.severity
+        });
+    }
+
+    settings_->VariableMonitors.setValue(write_json_to_string(saved));
+    CHARGELAB_LOG_MESSAGE(debug) << "Saved " << monitors_.size() << " variable monitors";
+}
+
+void ConfigurationModule::loadMonitors() {
+    auto const value = settings_->VariableMonitors.getValue();
+    if (value.empty())
+        return;
+
+    auto const saved = read_json_from_string<detail::SavedVariableMonitoring>(value);
+    if (!saved.has_value()) {
+        CHARGELAB_LOG_MESSAGE(warning) << "Failed parsing saved variable monitors: " << value;
+        return;
+    }
+
+    monitors_.clear();
+    next_monitor_id_ = std::max(saved->nextMonitorId, 1);
+    for (auto const& entry : saved->monitors) {
+        if (monitors_.size() >= kMaxVariableMonitors)
+            break;
+        if (entry.id <= 0)
+            continue;
+
+        MonitorRecord monitor {};
+        monitor.id = entry.id;
+        monitor.component = entry.component;
+        monitor.variable = entry.variable;
+        monitor.transaction = entry.transaction;
+        monitor.value = entry.value;
+        monitor.type = entry.type;
+        monitor.severity = entry.severity;
+        monitors_.push_back(std::move(monitor));
+
+        // Never hand out a saved monitor's id again.
+        next_monitor_id_ = std::max(next_monitor_id_, entry.id + 1);
+    }
+
+    monitoring_base_ = saved->monitoringBase;
+    if (saved->monitoringLevel >= 0 && saved->monitoringLevel <= 9)
+        monitoring_level_ = saved->monitoringLevel;
+
+    CHARGELAB_LOG_MESSAGE(info) << "Loaded " << monitors_.size() << " variable monitors";
 }
 
 ConfigurationModule::~ConfigurationModule() {
@@ -165,6 +227,7 @@ ConfigurationModule::readMonitoredValue(MonitorRecord const& monitor) const {
         // UpperThreshold/LowerThreshold/Periodic simply won't match a non-numeric variable's semantics.
         auto const data_type = metadata.model2_0->variable_characteristics.dataType;
         if (data_type == ocpp2_0::DataEnumType::kdecimal || data_type == ocpp2_0::DataEnumType::kinteger) {
+            value.numeric_type = true;
             value.numeric = string::ToDouble(value.text);
         }
 
@@ -246,6 +309,10 @@ void ConfigurationModule::evaluateMonitors() {
                 // B08.FR spec: numeric variables trigger once the value has moved +/- monitorValue since the
                 // last report; non-numeric variables (boolean/string/enumeration) trigger on any change,
                 // regardless of monitorValue.
+                // A numeric variable with no value right now (e.g. a sensor not reading) waits for one.
+                if (actual_value->numeric_type && !actual_value->numeric.has_value())
+                    continue;
+
                 bool triggered;
                 if (actual_value->numeric.has_value()) {
                     triggered = !monitor.has_last_reported_value ||
@@ -821,12 +888,19 @@ ConfigurationModule::onSetVariableMonitoringReq(const ocpp2_0::SetVariableMonito
         results.push_back(std::move(result));
     }
 
+    bool const changed = std::any_of(results.begin(), results.end(), [](ocpp2_0::SetMonitoringResultType const& x) {
+        return x.status == ocpp2_0::SetMonitoringStatusEnumType::kAccepted;
+    });
+    if (changed)
+        saveMonitors();
+
     return ocpp2_0::SetVariableMonitoringResponse {std::move(results)};
 }
 
 std::optional<ocpp2_0::ResponseToRequest<ocpp2_0::ClearVariableMonitoringResponse>>
 ConfigurationModule::onClearVariableMonitoringReq(const ocpp2_0::ClearVariableMonitoringRequest &request) {
     std::vector<ocpp2_0::ClearMonitoringResultType> results;
+    bool cleared = false;
     for (auto const& id : request.id) {
         auto it = std::find_if(monitors_.begin(), monitors_.end(), [&](MonitorRecord const& monitor) {
             return monitor.id == id;
@@ -843,8 +917,12 @@ ConfigurationModule::onClearVariableMonitoringReq(const ocpp2_0::ClearVariableMo
                     ocpp2_0::ClearMonitoringStatusEnumType::kAccepted,
                     id
             });
+            cleared = true;
         }
     }
+
+    if (cleared)
+        saveMonitors();
 
     return ocpp2_0::ClearVariableMonitoringResponse {std::move(results)};
 }
@@ -858,6 +936,7 @@ ConfigurationModule::onSetMonitoringBaseReq(const ocpp2_0::SetMonitoringBaseRequ
     if (request.monitoringBase != ocpp2_0::MonitoringBaseEnumType::kAll) {
         monitors_.clear();
     }
+    saveMonitors();
 
     return ocpp2_0::SetMonitoringBaseResponse {ocpp2_0::GenericDeviceModelStatusEnumType::kAccepted};
 }
@@ -869,6 +948,7 @@ ConfigurationModule::onSetMonitoringLevelReq(const ocpp2_0::SetMonitoringLevelRe
     }
 
     monitoring_level_ = request.severity;
+    saveMonitors();
     return ocpp2_0::SetMonitoringLevelResponse {ocpp2_0::GenericStatusEnumType::kAccepted};
 }
 
