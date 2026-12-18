@@ -85,6 +85,7 @@ namespace chargelab {
 
     private:
         void advanceConnectorState(detail::ReportedConnectorStatus& reported, charger::ConnectorStatus const& current);
+        std::optional<ocpp2_0::StatusNotificationCustomData> getStatusCustomData2_0(charger::ConnectorStatus const& current);
         void reportFaultEvent2_0(
                 ocpp2_0::OcppRemote &remote,
                 ocpp2_0::EVSEType const& evse,

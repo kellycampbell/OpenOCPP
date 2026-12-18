@@ -99,8 +99,11 @@ void ConnectorStatusModule::runStep(ocpp2_0::OcppRemote &remote) {
         if (pending_connector_status_req_.operationInProgress())
             continue;
 
+        auto custom_data = getStatusCustomData2_0(current_state.value());
         if (!reported_status.force_update && reported_status.last_reported_status2_0.has_value()) {
-            if (current_status == reported_status.last_reported_status2_0->connectorStatus)
+            // A change in fault details alone is resent too, so the CSMS sees the current ones.
+            if (current_status == reported_status.last_reported_status2_0->connectorStatus
+                && custom_data == reported_status.last_reported_status2_0->customData)
                 continue;
 
             // Note: rate limiting charging status doesn't appear to be part of the 2.0.1 spec
@@ -111,13 +114,35 @@ void ConnectorStatusModule::runStep(ocpp2_0::OcppRemote &remote) {
                 ocpp2_0::DateTime{platform_->systemClockNow()},
                 current_status,
                 entry.first.id,
-                entry.first.connectorId.value()
+                entry.first.connectorId.value(),
+                std::move(custom_data)
         });
         pending_connector_status_req_.setWithTimeout(
                 settings_->DefaultMessageTimeout.getValue(),
                 remote.sendStatusNotificationReq(pending_connector_status_update2_0_->second)
         );
     }
+}
+
+// The customData for a 2.0.1 StatusNotification: a Faulted connector's techCode/techInfo, when the
+// station gives a vendorId to file them under (FaultedStatus2_0::vendorId). Non-standard, so a
+// CSMS may well ignore it; the Connector.Problem NotifyEvent below is the standard report.
+std::optional<ocpp2_0::StatusNotificationCustomData>
+ConnectorStatusModule::getStatusCustomData2_0(charger::ConnectorStatus const& current) {
+    if (!current.faulted_status.has_value())
+        return std::nullopt;
+
+    auto const& faulted = current.faulted_status->status2_0;
+    if (!faulted.vendorId.has_value() || (!faulted.techCode.has_value() && !faulted.techInfo.has_value()))
+        return std::nullopt;
+
+    ocpp2_0::StatusNotificationCustomData result {};
+    result.vendorId = ocpp2_0::StringPrimitive<255> {faulted.vendorId->substr(0, 255)};
+    if (faulted.techCode.has_value())
+        result.techCode = ocpp2_0::StringPrimitive<50> {faulted.techCode->substr(0, 50)};
+    if (faulted.techInfo.has_value())
+        result.techInfo = ocpp2_0::StringPrimitive<500> {faulted.techInfo->substr(0, 500)};
+    return result;
 }
 
 // A 2.0.1 StatusNotification carries only the connector status, so a bare Faulted tells the CSMS

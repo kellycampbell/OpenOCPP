@@ -40,7 +40,11 @@ namespace chargelab {
             // the connector is no longer faulted, so keep them stable while the fault is.
             std::optional<std::string> techCode;
             std::optional<std::string> techInfo;
-            CHARGELAB_JSON_INTRUSIVE(FaultedStatus2_0, reason, techCode, techInfo)
+            // When set (at most 255 chars), techCode/techInfo also go on the Faulted
+            // StatusNotification itself, as customData under this vendorId - CustomDataType
+            // requires one. Unset leaves customData off.
+            std::optional<std::string> vendorId;
+            CHARGELAB_JSON_INTRUSIVE(FaultedStatus2_0, reason, techCode, techInfo, vendorId)
         };
 
         struct FaultedStatus {
