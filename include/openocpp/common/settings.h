@@ -9,10 +9,13 @@
 #include "openocpp/common/logging.h"
 #include "openocpp/interface/element/storage_interface.h"
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <utility>
 #include <mutex>
+#include <string>
+#include <vector>
 
 #include "openocpp/protocol/ocpp2_0/types/component_type.h"
 #include "openocpp/protocol/ocpp2_0/types/variable_type.h"
@@ -3563,6 +3566,19 @@ namespace chargelab {
 
             auto const id = setting->getId();
             bool saved = setting->getMetadata().config.isIncludeInSave();
+
+            // The setting was in the saved file before it was registered: it's
+            // recognised now, so drop its held-back warning.
+            unrecognised_saved_entries_.erase(
+                std::remove_if(
+                    unrecognised_saved_entries_.begin(),
+                    unrecognised_saved_entries_.end(),
+                    [&](auto const& entry) {
+                        return string::EqualsIgnoreCaseAscii(entry.first, id);
+                    }
+                ),
+                unrecognised_saved_entries_.end()
+            );
             combined_setting_list_.resize(combined_setting_list_.size()+1);
             combined_setting_list_.back() = setting.get();
             custom_setting_list_.resize(custom_setting_list_.size()+1);
@@ -3698,6 +3714,20 @@ namespace chargelab {
             active_transition_ = std::nullopt;
         }
 
+        // Warns about the saved entries that no setting has claimed. The first
+        // load runs before the station registers its custom settings, so until
+        // this is called the warnings are held back rather than logged for every
+        // custom setting. Call it once the custom settings are registered; later
+        // loads then warn straight away.
+        void reportUnrecognisedSavedSettings() {
+            std::lock_guard lock(mutex_);
+            for (auto const& entry : unrecognised_saved_entries_) {
+                CHARGELAB_LOG_MESSAGE(warning) << "Unrecognised entry in saved settings: " << entry.first << " = " << entry.second;
+            }
+            unrecognised_saved_entries_.clear();
+            unrecognised_settings_reported_ = true;
+        }
+
     private:
         void loadFromStorageInternal(std::optional<std::string> const& key) {
             CHARGELAB_TRY {
@@ -3732,7 +3762,12 @@ namespace chargelab {
                         }
 
                         if (!loaded_setting) {
-                            CHARGELAB_LOG_MESSAGE(warning) << "Unrecognised entry in saved settings: " << record.key << " = " << LoggableSettingValue(record.key, record.value);
+                            auto loggable = LoggableSettingValue(record.key, record.value);
+                            if (unrecognised_settings_reported_) {
+                                CHARGELAB_LOG_MESSAGE(warning) << "Unrecognised entry in saved settings: " << record.key << " = " << loggable;
+                            } else {
+                                unrecognised_saved_entries_.emplace_back(record.key, std::move(loggable));
+                            }
                         }
                     }
 
@@ -3750,6 +3785,10 @@ namespace chargelab {
         std::vector<std::shared_ptr<SettingBase>> custom_setting_list_;
         std::vector<SettingBase*> combined_setting_list_;
         std::optional<SettingTransitionType> active_transition_;
+        // Saved entries no setting has claimed yet, with their loggable values;
+        // see reportUnrecognisedSavedSettings().
+        std::vector<std::pair<std::string, std::string>> unrecognised_saved_entries_;
+        bool unrecognised_settings_reported_ = false;
     };
 
 #undef CHARGELAB_DEVICE_MODEL
