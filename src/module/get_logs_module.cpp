@@ -133,32 +133,48 @@ GetLogsModule::~GetLogsModule() {
 void GetLogsModule::runUnconditionally() {
     reportQueueSize();
     uploadLogs();
-    flushLogMessages();
+    flushLogMessages(false);
 }
 
-void GetLogsModule::flushLogMessages() {
+void GetLogsModule::flushLogMessages(bool flush_all) {
     // Note: this runs on the OCPP task. Entries are copied out of log_buffer_ and only then turned
     // into heap-allocated LogLines, so the log-emitting tasks never allocate or take ownership.
-    LogBuffer::Entry entry {};
-    std::string message;
-    for (int i=0; i < kMaxFlushPerCall; i++) {
-        if (!log_buffer_.popFront(entry, message)) {
+    //
+    // Only the lines waiting at the start are flushed, so lines logged meanwhile can't keep this going.
+    int remaining = log_buffer_.size();
+    while (remaining > 0 && (flush_all || log_buffer_.pendingBytes() >= kLogBlockBytes)) {
+        std::size_t block_bytes = 0;
+        bool const compressed = log_queue_.appendBlock([&]() -> std::optional<detail::LogLine> {
+            LogBuffer::Entry entry {};
+            std::string message;
+            if (remaining <= 0 || block_bytes >= kLogBlockBytes) {
+                return std::nullopt;
+            }
+            if (!log_buffer_.popFront(entry, message)) {
+                remaining = 0;
+                return std::nullopt;
+            }
+            remaining--;
+            block_bytes += LogBuffer::kHeaderBytes + entry.length;
+
+            if (entry.truncated()) {
+                // Note: recorded inline so a truncated line is identifiable in the uploaded log itself,
+                // not just in the counters.
+                message += "...[+" + std::to_string(entry.truncated_bytes) + " bytes truncated]";
+                truncated_lines_++;
+            }
+
+            return detail::LogLine {
+                    entry.message_index,
+                    entry.timestamp,
+                    entry.logLevel(),
+                    std::move(message)
+            };
+        });
+        if (!compressed) {
+            // Note: out of memory. The lines stay in log_buffer_ for the next call.
             break;
         }
-
-        if (entry.truncated()) {
-            // Note: recorded inline so a truncated line is identifiable in the uploaded log itself,
-            // not just in the counters.
-            message += "...[+" + std::to_string(entry.truncated_bytes) + " bytes truncated]";
-            truncated_lines_++;
-        }
-
-        log_queue_.pushBack(detail::LogLine{
-                entry.message_index,
-                entry.timestamp,
-                entry.logLevel(),
-                std::move(message)
-        });
     }
 
     // Note: LogMaxRetainedBytes caps the compressed size. Whole blocks are dropped rather than
@@ -259,7 +275,8 @@ void GetLogsModule::reportQueueSize() {
         truncated_lines_ = 0;
     }
 
-    CHARGELAB_LOG_MESSAGE(info) << "Total log queue size: " << log_queue_.totalBytes();
+    CHARGELAB_LOG_MESSAGE(info) << "Total log queue size: " << log_queue_.totalBytes()
+                                << " (" << log_buffer_.pendingBytes() << " bytes waiting to be compressed)";
 }
 
 void GetLogsModule::uploadLogs() {
@@ -307,6 +324,9 @@ void GetLogsModule::startUploadAttempt() {
         job->latest_timestamp = log.latestTimestamp->getTimestamp();
     }
     job->only_security_logs = operation_->request.logType == ocpp2_0::LogEnumType::kSecurityLog;
+
+    // Include the lines still waiting to be compressed.
+    flushLogMessages(true);
 
     // Note: a copy of the compressed blocks (a memcpy, mostly into PSRAM), so the worker never
     // touches log_queue_, and lines added or trimmed during the upload don't affect it.

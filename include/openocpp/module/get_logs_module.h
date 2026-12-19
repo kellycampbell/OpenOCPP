@@ -163,8 +163,10 @@ namespace chargelab {
         // and rendered into the uploaded log rather than being dropped silently.
         static constexpr int kLogBufferBytes = 64*1024;
         static constexpr int kMaxLogLineBytes = 2048;
-        // Note: bounds how many entries are moved to log_queue_ per runUnconditionally call.
-        static constexpr int kMaxFlushPerCall = 64;
+        // Lines wait in the log buffer until this many bytes have built up, and are then compressed
+        // together into one block of log_queue_. The rest of the buffer is headroom for bursts of
+        // lines logged while the OCPP task is busy.
+        static constexpr std::size_t kLogBlockBytes = 16*1024;
 
         // Note: arbitrary random assigned ID
         static constexpr std::uint64_t kOperationGroupId = 0xDB0A571F9D6E2A10ull;
@@ -179,7 +181,7 @@ namespace chargelab {
 
     private:
         void runUnconditionally() override;
-        void flushLogMessages();
+        void flushLogMessages(bool flush_all);
 
         std::optional<ocpp2_0::ResponseToRequest<ocpp2_0::GetLogResponse>>
         onGetLogReq(const ocpp2_0::GetLogRequest& request) override;

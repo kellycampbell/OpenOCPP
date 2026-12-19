@@ -36,6 +36,34 @@ namespace chargelab {
             static constexpr std::size_t kInflateBufferInitialSize = 256;
             static constexpr std::size_t kDeflateBufferStepSize = 256;
         };
+
+        /**
+         * Allocator for zlib's own state: about 15 KB per deflate stream and 9 KB per inflate stream
+         * with the settings above. On ESP32 these go in PSRAM, falling back to internal RAM when there
+         * is none. Adding a record to a queue needs one of each, and malloc would take them all from
+         * internal RAM (they are under CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL), leaving too little for
+         * TLS: the AES driver needs internal DMA buffers for every write, and fails the connection
+         * when it can't get them.
+         */
+        inline voidpf zlibAllocate(voidpf, uInt items, uInt size) {
+            auto const bytes = (std::size_t)items * size;
+#if defined(ESP_PLATFORM)
+            if (void* result = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)) {
+                return result;
+            }
+            return heap_caps_malloc(bytes, MALLOC_CAP_8BIT);
+#else
+            return std::malloc(bytes);
+#endif
+        }
+
+        inline void zlibRelease(voidpf, voidpf ptr) {
+#if defined(ESP_PLATFORM)
+            heap_caps_free(ptr);
+#else
+            std::free(ptr);
+#endif
+        }
     }
 
     class CompressedOutputStreamZLib {
@@ -99,6 +127,11 @@ namespace chargelab {
             return true;
         }
 
+        // False if zlib couldn't allocate its state, in which case records are ignored.
+        [[nodiscard]] bool isOpen() const {
+            return initialized_;
+        }
+
         [[nodiscard]] std::size_t approximateTotalBytes() const {
             if (!initialized_)
                 return 0;
@@ -132,8 +165,8 @@ namespace chargelab {
 
         void resetInternal() {
             buffer_.resize(detail::CompressedStreamZlibConstants::kDeflateBufferStepSize);
-            stream_.zalloc = Z_NULL;
-            stream_.zfree = Z_NULL;
+            stream_.zalloc = detail::zlibAllocate;
+            stream_.zfree = detail::zlibRelease;
             stream_.opaque = Z_NULL;
             stream_.next_in = Z_NULL;
             stream_.avail_in = 0;
@@ -174,8 +207,8 @@ namespace chargelab {
               ignore_read_errors_(ignore_read_errors)
         {
             buffer_.resize(detail::CompressedStreamZlibConstants::kInflateBufferInitialSize);
-            stream_.zalloc = Z_NULL;
-            stream_.zfree = Z_NULL;
+            stream_.zalloc = detail::zlibAllocate;
+            stream_.zfree = detail::zlibRelease;
             stream_.opaque = Z_NULL;
             stream_.next_in = data;
             stream_.avail_in = size;
@@ -380,10 +413,13 @@ namespace chargelab {
     /**
      * A FIFO of records stored as a sequence of independently compressed blocks.
      *
-     * Only the last block takes new records, and every pushBack decompresses and rewrites it, so it
+     * With pushBack only the last block takes new records, and every call decompresses and rewrites it, so it
      * is kept in internal RAM. Once it fills up and a new block is started it is moved to PSRAM,
      * where the older blocks, which are only read or dropped, are kept. Large queues then cost
      * internal RAM for just the one block being written.
+     *
+     * appendBlock instead compresses a batch of records once, straight into a finished block. Use it
+     * where records can be collected first, as rewriting a block for each record is expensive.
      */
     class CompressedQueueRawZLib {
     public:
@@ -522,6 +558,45 @@ namespace chargelab {
                 }
                 blocks_.push_back(makeBlock(deflate_buffer_, false));
             }
+        }
+
+        /**
+         * Compresses the records returned by supplier, up to the first std::nullopt, into a new block
+         * in PSRAM. Returns false, without having called supplier, if there's no memory to compress with.
+         */
+        template <typename Supplier>
+        bool appendBlock(Supplier&& supplier) {
+            bool empty = true;
+            {
+                CompressedOutputStreamZLib writer{deflate_buffer_};
+                if (!writer.isOpen()) {
+                    return false;
+                }
+
+                while (true) {
+                    std::optional<std::string> const record = supplier();
+                    if (!record.has_value())
+                        break;
+
+                    writer.addRecord(record.value());
+                    empty = false;
+                }
+
+                if (empty) {
+                    return true;
+                }
+                if (!writer.close()) {
+                    CHARGELAB_LOG_MESSAGE(error) << "Failed closing compressed stream - dropping block";
+                    return true;
+                }
+            }
+
+            // Note: freeing the writer before allocating the block
+            if (!blocks_.empty()) {
+                place(blocks_.back(), true);
+            }
+            blocks_.push_back(makeBlock(deflate_buffer_, true));
+            return true;
         }
 
         template <typename Visitor>
@@ -694,6 +769,18 @@ namespace chargelab {
 
         void pushBack(T const& value) {
             queue_.pushBack(Serializer::write(value));
+        }
+
+        // Note: supplier returns std::optional<T>; see CompressedQueueRawZLib::appendBlock.
+        template <typename Supplier>
+        bool appendBlock(Supplier&& supplier) {
+            return queue_.appendBlock([&]() -> std::optional<std::string> {
+                std::optional<T> const value = supplier();
+                if (!value.has_value())
+                    return std::nullopt;
+
+                return Serializer::write(value.value());
+            });
         }
 
         template<typename Visitor>

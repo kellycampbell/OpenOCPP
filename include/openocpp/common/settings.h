@@ -2021,7 +2021,7 @@ namespace chargelab {
         };
 
         // Compressed size of the log history kept for GetLog uploads. The oldest compressed blocks
-        // (about 5 KB each) are dropped once it is exceeded; takes effect without a reboot.
+        // (about 3 KB each) are dropped once it is exceeded; takes effect without a reboot.
         SettingInt LogMaxRetainedBytes {
                 []() {
                     return SettingMetadata {

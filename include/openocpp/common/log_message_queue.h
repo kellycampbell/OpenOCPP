@@ -161,6 +161,7 @@ namespace chargelab {
             std::memcpy(buffer_ + write_ + kHeaderBytes, prefix.data(), prefix_stored);
             std::memcpy(buffer_ + write_ + kHeaderBytes + prefix_stored, message.data(), message_stored);
             write_ += record_bytes;
+            pending_bytes_ += record_bytes;
             count_++;
 
             return !evicted;
@@ -185,6 +186,14 @@ namespace chargelab {
         [[nodiscard]] int size() const {
             std::lock_guard lock {mutex_};
             return count_;
+        }
+
+        /**
+         * The bytes taken up by the entries waiting to be read, headers included.
+         */
+        [[nodiscard]] std::size_t pendingBytes() const {
+            std::lock_guard lock {mutex_};
+            return pending_bytes_;
         }
 
         [[nodiscard]] bool empty() const {
@@ -212,6 +221,7 @@ namespace chargelab {
 
         void advance(std::size_t record_bytes) {
             begin_ += record_bytes;
+            pending_bytes_ -= record_bytes;
             count_--;
             if (wrapped_ && begin_ >= wrap_end_) {
                 // Note: the oldest data was the tail before the skipped gap; what remains starts at 0.
@@ -251,6 +261,7 @@ namespace chargelab {
         std::size_t begin_ = 0;
         std::size_t write_ = 0;
         std::size_t wrap_end_ = 0;
+        std::size_t pending_bytes_ = 0;
         bool wrapped_ = false;
         int count_ = 0;
         int dropped_ = 0;
