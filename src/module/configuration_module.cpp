@@ -564,8 +564,10 @@ ConfigurationModule::onChangeConfigurationReq(const ocpp1_6::ChangeConfiguration
 
 std::optional<ocpp1_6::ResponseToRequest<ocpp1_6::ChangeConfigurationRsp>>
 ConfigurationModule::changeConfiguration(const ocpp1_6::ChangeConfigurationReq& req, bool force_change) {
-    CHARGELAB_LOG_MESSAGE(info) << "changing configuration, key:" << req.key.value() << ", value:" << req.value.value();
     auto const state = settings_->getSettingState(req.key.value());
+    // The setting's own id, since keys match case-insensitively but secrets are recognised by exact case.
+    CHARGELAB_LOG_MESSAGE(info) << "changing configuration, key:" << req.key.value() << ", value:"
+        << LoggableSettingValue(state.has_value() ? state->id : req.key.value(), req.value.value());
     if (!force_change) {
         if (!state.has_value() || (!state->config.isAllowOcppWrite() && !state->config.isAllowOcppRead()))
             return ocpp1_6::ChangeConfigurationRsp{ocpp1_6::ConfigurationStatus::kNotSupported};

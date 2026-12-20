@@ -596,6 +596,21 @@ namespace chargelab {
             CHARGELAB_LOG_MESSAGE(info) << "Rolling back value for setting/transition " << getId() << "/" << transition_type_ << " to: " << loggable(current_value_.value());
         }
 
+        // Updates the current value directly, for a value that's really held somewhere else (e.g. the WiFi driver's
+        // saved credentials). Unlike forceValue, a pending value is kept, unless it's now the same as the current one.
+        // Not validated, since the value is already in use.
+        void forceCurrentValue(std::string const& value) {
+            std::lock_guard lock{detail::SharedSettingLock::mutex_};
+            if (current_value_.value() != value) {
+                current_value_ = value;
+                setModified(true);
+            }
+            if (!transition_in_progress_ && pending_value_.has_value() && pending_value_->value() == value) {
+                pending_value_ = std::nullopt;
+                setModified(true);
+            }
+        }
+
         bool forceValue(std::string const& value) {
             if (!validator_(value)) {
                 CHARGELAB_LOG_MESSAGE(warning) << "Failed setting " << getId() << " to '" << loggable(value) << "' - validation failed";
@@ -1951,7 +1966,8 @@ namespace chargelab {
                     };
                 },
                 SettingTransitionType::kConnection,
-                [](auto const&) {return true;}
+                // An SSID is 1 to 32 bytes.
+                [](auto const& value) {return !value.empty() && value.size() <= 32;}
         };
 
         SettingTransitionString WifiPassword {
@@ -1965,7 +1981,12 @@ namespace chargelab {
                     };
                 },
                 SettingTransitionType::kConnection,
-                [](auto const&) {return true;}
+                // Empty for an open network, an 8 to 63 character passphrase, or a 64 digit hex key.
+                [](auto const& value) {
+                    if (value.size() == 64)
+                        return value.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos;
+                    return value.empty() || (value.size() >= 8 && value.size() <= 63);
+                }
         };
 
         SettingInt WifiReconnectInterval {
