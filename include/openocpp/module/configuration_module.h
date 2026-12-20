@@ -177,9 +177,14 @@ namespace chargelab {
         ocpp2_0::MonitoringBaseEnumType monitoring_base_ = ocpp2_0::MonitoringBaseEnumType::kAll;
         int monitoring_level_ = 9;
 
+        // Monitor events not yet sent in a NotifyEvent. Nothing is sent while the CSMS can't be reached, so
+        // the queue is bounded: see raiseMonitorEvent().
         std::vector<ocpp2_0::EventDataType> pending_events_ {};
+        // Events dropped from a full queue since the last NotifyEvent was sent.
+        int dropped_events_ = 0;
 
         static constexpr std::size_t kMaxVariableMonitors = 64;
+        static constexpr std::size_t kMaxPendingEvents = 64;
     };
 }
 

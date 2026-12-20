@@ -199,6 +199,11 @@ void ConfigurationModule::runStep(ocpp2_0::OcppRemote &remote) {
         };
 
         if (remote.sendNotifyEventReq(request).has_value()) {
+            if (dropped_events_ > 0) {
+                CHARGELAB_LOG_MESSAGE(warning) << "Sent " << pending_events_.size() << " monitor events; "
+                                               << dropped_events_ << " older ones were dropped while unsent";
+                dropped_events_ = 0;
+            }
             pending_events_.clear();
         }
     }
@@ -262,6 +267,29 @@ void ConfigurationModule::raiseMonitorEvent(
     event.eventNotificationType = ocpp2_0::EventNotificationEnumType::kCustomMonitor;
     event.component = monitor.component;
     event.variable = monitor.variable;
+
+    // While the CSMS can't be reached these events wait in pending_events_, so keep it bounded. A Delta or
+    // Periodic monitor reports a current value, so only its latest one is worth sending: it replaces the
+    // unsent one, and moves to the back to keep the queue in time order. Threshold events are all kept,
+    // since each raise and clear matters, and past kMaxPendingEvents the oldest event of any kind is dropped.
+    bool const latest_only = monitor.type == ocpp2_0::MonitorEnumType::kDelta ||
+            monitor.type == ocpp2_0::MonitorEnumType::kPeriodic ||
+            monitor.type == ocpp2_0::MonitorEnumType::kPeriodicClockAligned;
+    if (latest_only) {
+        auto const unsent = std::find_if(pending_events_.begin(), pending_events_.end(),
+                [&](ocpp2_0::EventDataType const& x) { return x.variableMonitoringId == monitor.id; });
+        if (unsent != pending_events_.end())
+            pending_events_.erase(unsent);
+    }
+
+    if (pending_events_.size() >= kMaxPendingEvents) {
+        if (dropped_events_ == 0) {
+            CHARGELAB_LOG_MESSAGE(warning) << "Monitor event queue full (" << kMaxPendingEvents
+                                           << " unsent), dropping the oldest events until it can be sent";
+        }
+        pending_events_.erase(pending_events_.begin());
+        dropped_events_++;
+    }
 
     pending_events_.push_back(std::move(event));
 }
