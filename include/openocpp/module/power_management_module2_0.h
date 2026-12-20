@@ -2,6 +2,7 @@
 #define CHARGELAB_OPEN_FIRMWARE_POWER_MANAGEMENT_MODULE2_0_H
 
 #include "openocpp/common/staggered_report_timer.h"
+#include "openocpp/common/status_report_interval.h"
 #include "openocpp/module/common_templates.h"
 #include "openocpp/interface/component/system_interface.h"
 #include "openocpp/interface/station_interface.h"
@@ -140,7 +141,7 @@ namespace chargelab {
         SteadyPointMillis start_timestamp_;
 
         std::optional<std::pair<SystemTimeMillis, SystemTimeMillis>> last_charging_profile_update_;
-        // Slot 3 of 4: see DiagnosticReportIntervalSeconds.
+        // Slot 3 of 4: see StatusReportInterval.
         StaggeredReportTimer journal_capacity_report_timer_ {3};
         std::optional<std::pair<ocpp2_0::GetChargingProfilesRequest, detail::ReportCharingProfileState>> pending_get_charging_profiles_request_;
 

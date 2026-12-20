@@ -2057,7 +2057,8 @@ namespace chargelab {
         };
 
         // How often the periodic status lines (free heap, log queue size, disk usage, smart charging
-        // journal capacity) are logged. Takes effect without a reboot.
+        // journal capacity) are logged while the charger is active, and how often the heap variables are
+        // updated. Takes effect without a reboot. See StatusReportInterval.
         SettingInt DiagnosticReportIntervalSeconds {
                 []() {
                     return SettingMetadata {
@@ -2066,6 +2067,21 @@ namespace chargelab {
                             DeviceModel1_6 {"DiagnosticReportIntervalSeconds"},
                             DeviceModel2_0 {{"CustomizationCtrlr"}, {"DiagnosticReportIntervalSeconds"}, {"s", ocpp2_0::DataEnumType::kinteger}},
                             std::to_string(30)
+                    };
+                },
+                [](auto const& value) {return value >= 1 && value <= 24*60*60;}
+        };
+
+        // How often the same status lines are logged while the charger is idle. Has no effect if it's
+        // shorter than DiagnosticReportIntervalSeconds.
+        SettingInt DiagnosticIdleReportIntervalSeconds {
+                []() {
+                    return SettingMetadata {
+                            "DiagnosticIdleReportIntervalSeconds",
+                            SettingConfig::rwPolicy(),
+                            DeviceModel1_6 {"DiagnosticIdleReportIntervalSeconds"},
+                            DeviceModel2_0 {{"CustomizationCtrlr"}, {"DiagnosticIdleReportIntervalSeconds"}, {"s", ocpp2_0::DataEnumType::kinteger}},
+                            std::to_string(15*60)
                     };
                 },
                 [](auto const& value) {return value >= 1 && value <= 24*60*60;}
@@ -3458,6 +3474,7 @@ namespace chargelab {
                     &LocalAuthorizeOffline,
                     &LocalPreAuthorize,
                     &DiagnosticReportIntervalSeconds,
+                    &DiagnosticIdleReportIntervalSeconds,
                     &LogMaxRetainedBytes,
                     &LogStreamingEnabled,
                     &MaxChargingProfilesInstalled,

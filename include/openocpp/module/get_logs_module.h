@@ -10,6 +10,7 @@
 #include "openocpp/common/serialization.h"
 #include "openocpp/common/compressed_queue.h"
 #include "openocpp/common/staggered_report_timer.h"
+#include "openocpp/common/status_report_interval.h"
 
 #include <atomic>
 #include <cstdint>
@@ -212,7 +213,7 @@ namespace chargelab {
         // The upload attempt in progress, if any. Only touched from the OCPP task.
         std::shared_ptr<detail::UploadJob> upload_job_ = nullptr;
         detail::UploadThread upload_thread_;
-        // Slot 1 of 4: see DiagnosticReportIntervalSeconds.
+        // Slot 1 of 4: see StatusReportInterval.
         StaggeredReportTimer queue_size_report_timer_ {1};
         using LogBuffer = LogMessageQueue;
 

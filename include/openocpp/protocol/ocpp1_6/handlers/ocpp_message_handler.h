@@ -17,6 +17,7 @@
 #include "openocpp/common/ring_buffer.h"
 #include "openocpp/helpers/string.h"
 #include "openocpp/common/settings.h"
+#include "openocpp/common/status_report_interval.h"
 
 #include <memory>
 #include <utility>
@@ -94,6 +95,10 @@ namespace chargelab::ocpp1_6 {
 
                             CHARGELAB_LOG_MESSAGE(info) << "Call already in process but timeout elapsed - allowing call '" << action << "' waiting for: " << last_call_;
                         }
+
+                        // Note: an idle charger still sends heartbeats.
+                        if (action != ActionId::kHeartbeat)
+                            StatusReportInterval::noteRequestSent(now);
 
                         last_call_ = detail::PendingCall {unique_id, action, now};
                         return true;
@@ -212,6 +217,8 @@ namespace chargelab::ocpp1_6 {
 
                 case MessageType::kCall:
                     {
+                        StatusReportInterval::noteActivity(system_->steadyClockNow());
+
                         std::string unique_id;
                         if (!json::ReadValue<std::string>::read_json(reader, unique_id)) {
                             CHARGELAB_LOG_MESSAGE(warning) << "Bad message payload - missing or bad unique ID: " << message;
