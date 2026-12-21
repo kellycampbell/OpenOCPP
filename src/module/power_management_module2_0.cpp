@@ -164,7 +164,9 @@ void PowerManagementModule2_0::runStep(ocpp2_0::OcppRemote& remote) {
         if (now - last_charging_profile_update_->first < 0) {
             CHARGELAB_LOG_MESSAGE(warning) << "Re-computing charging profiles: system clock decreased";
         } else if (now - last_charging_profile_update_->second >= 0) {
-            CHARGELAB_LOG_MESSAGE(info) << "Re-computing charging profiles: passed re-compute threshold";
+            // Routine: happens at least every minute (see updateActiveChargingProfiles). Trace, not debug,
+            // because the firmware's builds log OpenOCPP at debug.
+            CHARGELAB_LOG_MESSAGE(trace) << "Re-computing charging profiles: passed re-compute threshold";
         } else {
             return;
         }
