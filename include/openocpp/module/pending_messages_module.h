@@ -250,6 +250,17 @@ namespace chargelab {
         std::unordered_map<int64_t, int> transaction_ids_;
         std::unordered_map<int64_t, int> sequence_ids_;
         std::optional<SteadyPointMillis> last_cache_update_ = std::nullopt;
+        // The offline queue stats as last logged by updateCacheAndStats(), which logs them only when they change.
+        struct LoggedStats {
+            std::size_t records;
+            std::size_t compressed_bytes;
+            std::size_t decompressed_bytes;
+            bool operator==(LoggedStats const& other) const {
+                return records == other.records && compressed_bytes == other.compressed_bytes &&
+                        decompressed_bytes == other.decompressed_bytes;
+            }
+        };
+        std::optional<LoggedStats> last_logged_stats_ = std::nullopt;
         std::optional<SteadyPointMillis> last_flush_to_disk_ = std::nullopt;
         bool pending_messages_changed_ = false;
         int32_t pending_messages_write_count_ = 0;

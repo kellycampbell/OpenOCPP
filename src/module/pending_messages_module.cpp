@@ -570,6 +570,14 @@ void PendingMessagesModule::updateCacheAndStats() {
     });
 
     auto const total_compressed_size = offline_queue_.totalBytes();
+
+    // The stats are worked out every kUpdateCacheAndStatsFrequencySeconds, since active_group_ids_ is
+    // needed, but logged only when they change: an empty queue that stays empty logs once.
+    LoggedStats const stats {total_records, total_compressed_size, total_decompressed_size};
+    if (last_logged_stats_.has_value() && last_logged_stats_.value() == stats)
+        return;
+    last_logged_stats_ = stats;
+
     double compression_ratio = 0;
     if (total_decompressed_size > 0)
         compression_ratio = (double)total_compressed_size/(double)total_decompressed_size;
