@@ -645,15 +645,16 @@ std::vector<StationInterface::schedule_type2_0> PowerManagementModule2_0::getAct
         if (!active_period.period.has_value())
             continue;
 
+        // A profile not valid yet, or no longer valid, is skipped; the rest are still considered.
         if (charging_profile.chargingProfile.validFrom.has_value()) {
             auto const ts = charging_profile.chargingProfile.validFrom->getTimestamp();
             if (ts.has_value() && ts.value() > now)
-                break;
+                continue;
         }
         if (charging_profile.chargingProfile.validTo.has_value()) {
             auto const ts = charging_profile.chargingProfile.validTo->getTimestamp();
             if (ts.has_value() && ts.value() <= now)
-                break;
+                continue;
         }
 
         auto it = active_profiles.find(charging_profile.chargingProfile.chargingProfilePurpose);
