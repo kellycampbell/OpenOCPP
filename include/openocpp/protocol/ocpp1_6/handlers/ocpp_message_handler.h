@@ -193,8 +193,6 @@ namespace chargelab::ocpp1_6 {
 
     private:
         void onMessage(WebsocketInterface& websocket, std::string const& message) {
-            CHARGELAB_LOG_MESSAGE(debug) << "Received OCPP message: " << message;
-
             stream::StringReader stream {message};
             json::JsonReader reader {stream};
             if (!json::expect_type<json::StartArrayType>(reader)) {
@@ -212,6 +210,7 @@ namespace chargelab::ocpp1_6 {
 
             switch (message_type) {
                 case MessageType::kValueNotFoundInEnum:
+                    CHARGELAB_LOG_MESSAGE(debug) << "Received OCPP message of unknown type: " << message;
                     dispatchUnexpectedMessage(message);
                     return;
 
@@ -232,6 +231,10 @@ namespace chargelab::ocpp1_6 {
                             dispatchUnexpectedMessage(message);
                             return;
                         }
+
+                        // Note: the payload is in the "Received message" line the websocket logged when it arrived;
+                        // this one marks when the OCPP task got to it.
+                        CHARGELAB_LOG_MESSAGE(debug) << "Handling OCPP call " << unique_id << " " << action_id;
 
                         switch (action_id) {
                             default:
@@ -296,6 +299,7 @@ namespace chargelab::ocpp1_6 {
                             dispatchUnexpectedMessage(message);
                             return;
                         }
+                        CHARGELAB_LOG_MESSAGE(debug) << "Handling OCPP call result " << unique_id;
 
                         std::optional<ActionId> action_id;
                         if (last_call_.has_value() && string::EqualsIgnoreCaseAscii(last_call_->unique_id, unique_id)) {
@@ -352,6 +356,7 @@ namespace chargelab::ocpp1_6 {
                             dispatchUnexpectedMessage(message);
                             return;
                         }
+                        CHARGELAB_LOG_MESSAGE(debug) << "Handling OCPP call error " << unique_id;
 
                         ErrorCode error_code;
                         if (!json::ReadValue<ErrorCode>::read_json(reader, error_code)) {
