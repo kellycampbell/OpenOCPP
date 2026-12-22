@@ -1995,11 +1995,13 @@ namespace chargelab {
                             "WifiReconnectInterval",
                             SettingConfig::rwPolicy(),
                             DeviceModel1_6 {"WifiReconnectInterval"},
-                            DeviceModel2_0 {{"CustomizationCtrlr"}, {"WifiReconnectInterval"}, {"s", ocpp2_0::DataEnumType::kinteger}},
-                            std::to_string(15)
+                            DeviceModel2_0 {{"CustomizationCtrlr"}, {"WifiReconnectInterval"}, {"s", ocpp2_0::DataEnumType::kinteger, 5, 300}},
+                            std::to_string(30)
                     };
                 },
-                [](auto const&) {return true;}
+                // coul: the bounds and default match WIFI_RECONNECT_INTERVAL_* in wifi_manager.h, which
+                // ocpp.cpp passes this value on to.
+                [](int const& value) {return value >= 5 && value <= 300;}
         };
 
         SettingBool WifiHideStationAccessPointAfterSetup {
