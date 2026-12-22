@@ -343,8 +343,9 @@ void ConfigurationModule::evaluateMonitors() {
 
                 bool triggered;
                 if (actual_value->numeric.has_value()) {
-                    triggered = !monitor.has_last_reported_value ||
-                            std::abs(actual_value->numeric.value() - monitor.last_reported_value) >= monitor.value;
+                    // An unchanged value never triggers, so a monitorValue of 0 means "any change".
+                    double const diff = std::abs(actual_value->numeric.value() - monitor.last_reported_value);
+                    triggered = !monitor.has_last_reported_value || (diff > 0 && diff >= monitor.value);
                 } else {
                     triggered = !monitor.has_last_reported_value ||
                             monitor.last_reported_text != actual_value->text;
