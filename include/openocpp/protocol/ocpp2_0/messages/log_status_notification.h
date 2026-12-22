@@ -18,10 +18,6 @@ namespace chargelab::ocpp2_0 {
         std::optional<StringPrimitive<50>> reason {};
         std::optional<StringPrimitive<500>> info {};
         CHARGELAB_JSON_INTRUSIVE(LogStatusNotificationCustomData, vendorId, reason, info)
-
-        bool operator==(LogStatusNotificationCustomData const& rhs) const {
-            return vendorId == rhs.vendorId && reason == rhs.reason && info == rhs.info;
-        }
     };
 
     struct LogStatusNotificationRequest {
