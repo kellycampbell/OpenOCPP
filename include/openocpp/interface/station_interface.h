@@ -211,6 +211,17 @@ namespace chargelab {
         virtual std::optional<std::string> getUnavailableDataVendorId() { return std::nullopt; }
 
         /**
+         * The vendorId to put on a failed log upload's 2.0.1 LogStatusNotification customData,
+         * which then says why the attempt failed: {vendorId, reason, info}. reason is a short
+         * code (StartFailed, RequestFailed, ConnectFailed, WriteFailed, NoResponse, HttpStatus,
+         * Exception), info the details (see GetLogsModule::finishUploadAttempt()). Default nullopt
+         * leaves customData off.
+         *
+         * @return the vendorId, at most 255 chars, e.g. "com.example.logUploadData"
+         */
+        virtual std::optional<std::string> getLogUploadDataVendorId() { return std::nullopt; }
+
+        /**
          * The techInfo for the cleared Connector.Problem NotifyEvent sent when a 2.0.1 fault ends
          * (see FaultedStatus2_0). It repeats the ended fault's techCode, and by default its
          * techInfo too; a station can add what it knows as the fault clears, e.g. readings taken

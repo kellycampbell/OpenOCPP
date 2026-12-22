@@ -6,6 +6,7 @@
 #include "openocpp/protocol/common/small_string.h"
 #include "openocpp/interface/element/rest_connection_interface.h"
 #include "openocpp/interface/platform_interface.h"
+#include "openocpp/interface/station_interface.h"
 #include "openocpp/common/log_message_queue.h"
 #include "openocpp/common/serialization.h"
 #include "openocpp/common/compressed_queue.h"
@@ -32,6 +33,9 @@ namespace chargelab {
             int total_failures = 0;
 
             std::optional<ocpp2_0::UploadLogStatusEnumType> last_status2_0 = std::nullopt;
+            std::optional<ocpp2_0::LogStatusNotificationCustomData> last_custom_data2_0 = std::nullopt;
+            // Why the latest attempt failed, repeated on the final UploadFailure (N01.FR.10).
+            std::optional<ocpp2_0::LogStatusNotificationCustomData> last_failure = std::nullopt;
             std::optional<SteadyPointMillis> first_attempt = std::nullopt;
         };
 
@@ -94,6 +98,8 @@ namespace chargelab {
                 kBadStatus,
                 // The worker thread couldn't be created (no memory for its stack).
                 kStartFailed,
+                // An exception escaped the upload (see failure_detail).
+                kException,
             };
 
             // Inputs
@@ -110,6 +116,10 @@ namespace chargelab {
             int lines = 0;
             int status_code = 0;
             std::int64_t duration_millis = 0;
+            // On failure: what went wrong, beyond the Result (e.g. "write returned -1"), and the
+            // internal heap at that moment, for the LogStatusNotification customData.
+            std::string failure_detail;
+            std::string heap_at_failure;
 
             // Set by the OCPP task to stop the worker early (a newer GetLog request, or shutdown).
             std::atomic<bool> cancel {false};
@@ -175,7 +185,8 @@ namespace chargelab {
     public:
         explicit GetLogsModule(
                 std::shared_ptr<PlatformInterface> platform,
-                std::shared_ptr<PendingMessagesModule> pending_messages
+                std::shared_ptr<PendingMessagesModule> pending_messages,
+                std::shared_ptr<StationInterface> station
         );
 
         ~GetLogsModule() override;
@@ -201,11 +212,17 @@ namespace chargelab {
         void stopUploadJob();
         static void runUploadJob(std::shared_ptr<PlatformInterface> platform, std::shared_ptr<detail::UploadJob> job);
         static std::string renderLine(detail::LogLine const& line);
-        void checkAndUpdateStatus(ocpp2_0::UploadLogStatusEnumType status);
+        static std::string describeHeap();
+        std::optional<ocpp2_0::LogStatusNotificationCustomData> failureCustomData(detail::UploadJob const& job) const;
+        void checkAndUpdateStatus(
+                ocpp2_0::UploadLogStatusEnumType status,
+                std::optional<ocpp2_0::LogStatusNotificationCustomData> custom_data = std::nullopt
+        );
 
     private:
         std::shared_ptr<PlatformInterface> platform_;
         std::shared_ptr<PendingMessagesModule> pending_messages_;
+        std::shared_ptr<StationInterface> station_;
         std::shared_ptr<Settings> settings_;
         std::shared_ptr<logging::LoggingListenerFunction> listener_;
 

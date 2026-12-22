@@ -61,12 +61,15 @@ void detail::UploadThread::join() {
 
 GetLogsModule::GetLogsModule(
         std::shared_ptr<PlatformInterface> platform,
-        std::shared_ptr<PendingMessagesModule> pending_messages
+        std::shared_ptr<PendingMessagesModule> pending_messages,
+        std::shared_ptr<StationInterface> station
 )
     : platform_(std::move(platform)),
-      pending_messages_(std::move(pending_messages))
+      pending_messages_(std::move(pending_messages)),
+      station_(std::move(station))
 {
     assert(platform_ != nullptr);
+    assert(station_ != nullptr);
     settings_ = platform_->getSettings();
     assert(settings_ != nullptr);
 
@@ -295,7 +298,7 @@ void GetLogsModule::uploadLogs() {
 
     if ((int)operation_->total_failures > optional::GetOrDefault(operation_->request.retries, 0)) {
         // N01.FR.10
-        checkAndUpdateStatus(ocpp2_0::UploadLogStatusEnumType::kUploadFailure);
+        checkAndUpdateStatus(ocpp2_0::UploadLogStatusEnumType::kUploadFailure, operation_->last_failure);
         operation_ = std::nullopt;
         return;
     }
@@ -377,6 +380,8 @@ void GetLogsModule::startUploadAttempt() {
     if (!started) {
         // Note: counted as a failed attempt in finishUploadAttempt(), so the request's retries apply.
         CHARGELAB_LOG_MESSAGE(error) << "Couldn't start the log upload thread (out of memory)";
+        job->failure_detail = "couldn't start the upload thread";
+        job->heap_at_failure = describeHeap();
         job->result = detail::UploadJob::Result::kStartFailed;
     }
 }
@@ -417,8 +422,10 @@ void GetLogsModule::finishUploadAttempt() {
 
     CHARGELAB_LOG_MESSAGE(warning) << "Log upload attempt " << (operation_->total_failures + 1) << " failed after "
                                    << job->duration_millis << " ms (" << job->bytes_written << " of "
-                                   << job->content_length << " bytes written)";
-    checkAndUpdateStatus(status);
+                                   << job->content_length << " bytes written; " << job->failure_detail
+                                   << (job->heap_at_failure.empty() ? "" : "; ") << job->heap_at_failure << ")";
+    operation_->last_failure = failureCustomData(*job);
+    checkAndUpdateStatus(status, operation_->last_failure);
     operation_->total_failures++;
 }
 
@@ -438,6 +445,10 @@ void GetLogsModule::runUploadJob(std::shared_ptr<PlatformInterface> platform, st
     auto const start = platform->steadyClockNow();
     auto const finish = [&](Result result) {
         job->duration_millis = static_cast<std::int64_t>(platform->steadyClockNow() - start);
+        if (result != Result::kSucceeded && result != Result::kCanceled) {
+            // Note: taken here, on the worker, as close to the failure as we can get.
+            job->heap_at_failure = describeHeap();
+        }
         job->result = result;
     };
 
@@ -473,6 +484,7 @@ void GetLogsModule::runUploadJob(std::shared_ptr<PlatformInterface> platform, st
         auto connection = platform->putRequest(job->uri);
         if (connection == nullptr) {
             CHARGELAB_LOG_MESSAGE(warning) << "Failed creating put request for: " << job->uri;
+            job->failure_detail = "couldn't create the PUT request";
             finish(Result::kConnectFailed);
             return;
         }
@@ -482,6 +494,7 @@ void GetLogsModule::runUploadJob(std::shared_ptr<PlatformInterface> platform, st
         connection->setHeader("Content-Disposition", job->filename);
         if (!connection->open(job->content_length)) {
             CHARGELAB_LOG_MESSAGE(warning) << "Failed opening connection to server";
+            job->failure_detail = "couldn't open the connection";
             finish(Result::kOpenFailed);
             return;
         }
@@ -499,6 +512,8 @@ void GetLogsModule::runUploadJob(std::shared_ptr<PlatformInterface> platform, st
                 if (written <= 0) {
                     CHARGELAB_LOG_MESSAGE(warning) << "Failed writing payload at " << (job->bytes_written + offset)
                                                    << " bytes: " << written;
+                    job->bytes_written += offset;
+                    job->failure_detail = "write returned " + std::to_string(written);
                     return false;
                 }
                 offset += (std::size_t)written;
@@ -531,6 +546,7 @@ void GetLogsModule::runUploadJob(std::shared_ptr<PlatformInterface> platform, st
 
         if (!connection->send()) {
             CHARGELAB_LOG_MESSAGE(warning) << "Failed finishing HTTP request";
+            job->failure_detail = "no response from the server";
             finish(Result::kSendFailed);
             return;
         }
@@ -538,11 +554,13 @@ void GetLogsModule::runUploadJob(std::shared_ptr<PlatformInterface> platform, st
         job->status_code = connection->getStatusCode();
         if (job->status_code == 403) {
             CHARGELAB_LOG_MESSAGE(warning) << "Unauthorized response from server: " << job->status_code;
+            job->failure_detail = "HTTP " + std::to_string(job->status_code);
             finish(Result::kPermissionDenied);
             return;
         }
         if (job->status_code < 200 || job->status_code >= 300) {
             CHARGELAB_LOG_MESSAGE(warning) << "Unexpected status code: " << job->status_code;
+            job->failure_detail = "HTTP " + std::to_string(job->status_code);
             finish(Result::kBadStatus);
             return;
         }
@@ -550,7 +568,8 @@ void GetLogsModule::runUploadJob(std::shared_ptr<PlatformInterface> platform, st
         finish(Result::kSucceeded);
     } CHARGELAB_CATCH {
         CHARGELAB_LOG_MESSAGE(error) << "Log upload failed unexpectedly: " << e.what();
-        finish(Result::kWriteFailed);
+        job->failure_detail = std::string("exception: ") + e.what();
+        finish(Result::kException);
     }
 }
 
@@ -589,14 +608,77 @@ std::string GetLogsModule::renderLine(detail::LogLine const& line) {
     return result;
 }
 
-void GetLogsModule::checkAndUpdateStatus(ocpp2_0::UploadLogStatusEnumType status) {
-    if (operation_->last_status2_0 == std::make_optional(status))
+std::string GetLogsModule::describeHeap() {
+#if defined(ESP_PLATFORM)
+    char text[80];
+    std::snprintf(text, sizeof(text), "internal heap %u free, largest block %u",
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    return text;
+#else
+    return {};
+#endif
+}
+
+std::optional<ocpp2_0::LogStatusNotificationCustomData>
+GetLogsModule::failureCustomData(detail::UploadJob const& job) const {
+    using Result = detail::UploadJob::Result;
+
+    auto const vendor_id = station_->getLogUploadDataVendorId();
+    if (!vendor_id.has_value())
+        return std::nullopt;
+
+    char const* reason = "UploadFailed";
+    switch (job.result.load()) {
+        case Result::kStartFailed: reason = "StartFailed"; break;
+        case Result::kConnectFailed: reason = "RequestFailed"; break;
+        case Result::kOpenFailed: reason = "ConnectFailed"; break;
+        case Result::kWriteFailed: reason = "WriteFailed"; break;
+        case Result::kSendFailed: reason = "NoResponse"; break;
+        case Result::kPermissionDenied:
+        case Result::kBadStatus: reason = "HttpStatus"; break;
+        case Result::kException: reason = "Exception"; break;
+        case Result::kRunning:
+        case Result::kSucceeded:
+        case Result::kCanceled: break;
+    }
+
+    // e.g. "attempt 1 of 1, 13233 ms, wrote 198708 of 781079 bytes; write returned -1; internal
+    // heap 1840 free, largest block 1024"
+    std::string info = "attempt " + std::to_string(operation_->total_failures + 1)
+            + " of " + std::to_string(optional::GetOrDefault(operation_->request.retries, 0) + 1)
+            + ", " + std::to_string(job.duration_millis) + " ms";
+    if (job.content_length > 0) {
+        info += ", wrote " + std::to_string(job.bytes_written) + " of " + std::to_string(job.content_length) + " bytes";
+    }
+    if (!job.failure_detail.empty()) {
+        info += "; " + job.failure_detail;
+    }
+    if (!job.heap_at_failure.empty()) {
+        info += "; " + job.heap_at_failure;
+    }
+
+    ocpp2_0::LogStatusNotificationCustomData result {};
+    result.vendorId = ocpp2_0::StringPrimitive<255> {vendor_id->substr(0, 255)};
+    result.reason = ocpp2_0::StringPrimitive<50> {std::string(reason)};
+    result.info = ocpp2_0::StringPrimitive<500> {info.substr(0, 500)};
+    return result;
+}
+
+void GetLogsModule::checkAndUpdateStatus(
+        ocpp2_0::UploadLogStatusEnumType status,
+        std::optional<ocpp2_0::LogStatusNotificationCustomData> custom_data
+) {
+    // Note: a repeated status is still sent when its customData differs, so each failed attempt
+    // reports its own reason even if the previous one failed with the same status.
+    if (operation_->last_status2_0 == std::make_optional(status) && operation_->last_custom_data2_0 == custom_data)
         return;
 
     pending_messages_->sendRequest2_0(
             ocpp2_0::LogStatusNotificationRequest {
                     status,
-                    operation_->request.requestId
+                    operation_->request.requestId,
+                    custom_data
             },
             PendingMessagePolicy {
                     PendingMessageType::kNotificationEvent,
@@ -610,6 +692,7 @@ void GetLogsModule::checkAndUpdateStatus(ocpp2_0::UploadLogStatusEnumType status
     );
 
     operation_->last_status2_0 = status;
+    operation_->last_custom_data2_0 = std::move(custom_data);
 }
 
 } // namespace chargelab

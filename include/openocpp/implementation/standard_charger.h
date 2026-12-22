@@ -96,7 +96,7 @@ namespace chargelab {
                     notNull(station)
             );
 
-            get_logs_module = std::make_shared<GetLogsModule>(notNull(platform), notNull(pending_messages_module));
+            get_logs_module = std::make_shared<GetLogsModule>(notNull(platform), notNull(pending_messages_module), notNull(station));
             boot_notification_module = std::make_shared<BootNotificationModule>(notNull(settings), notNull(platform));
             heartbeat_module = std::make_shared<HeartbeatModule>(notNull(settings), notNull(platform), notNull(boot_notification_module));
             configuration_module = std::make_shared<ConfigurationModule>(notNull(settings), notNull(platform));
